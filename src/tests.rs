@@ -19,8 +19,12 @@ async fn within<T>(f: impl Future<Output = T>) -> T {
         .expect("step did not finish within 10 s")
 }
 
+/// A parsed node. Listeners may reach the loopback test servers; the policy tests turn
+/// `deny_local` back on.
 fn node(s: &str) -> Node {
-    Node::parse(s).unwrap_or_else(|e| panic!("{s}: {e}"))
+    let mut n = Node::parse(s).unwrap_or_else(|e| panic!("{s}: {e}"));
+    n.policy.deny_local = false;
+    n
 }
 
 /// Start `serve()` for `listen` (port replaced by a free one) with the given chain; returns its address.
@@ -725,7 +729,7 @@ async fn http_serve_auth_header_and_scheme_are_case_insensitive() {
     let echo = echo_server().await;
     let req = format!("CONNECT {echo} HTTP/1.1\r\nproxy-AUTHORIZATION:   bAsIc dTpwYXNzd29yZC0xMjM=  \r\n\r\n");
     let (res, mut client) = http_req(&node("http://u:password-123@:0"), req.as_bytes()).await;
-    let (_c, _u, target) = res.unwrap();
+    let target = res.unwrap().target;
     assert_eq!(target, echo);
     assert_eq!(
         read_head(&mut client).await,
@@ -839,7 +843,11 @@ async fn http_serve_connect_tunnels_including_early_bytes() {
     // payload sent right behind the head (TLS ClientHello in real life) must reach the target
     let req = format!("CONNECT {echo} HTTP/1.1\r\n{AUTH}\r\n\r\nEARLY");
     let (res, mut client) = http_req(&node("http://u:password-123@:0"), req.as_bytes()).await;
-    let (mut c, mut u, _) = res.unwrap();
+    let Session {
+        client: mut c,
+        upstream: mut u,
+        ..
+    } = res.unwrap();
     tokio::spawn(async move { copy_bidirectional_with_sizes(&mut c, &mut u, COPY_BUF, COPY_BUF).await });
     assert_eq!(
         read_head(&mut client).await,
@@ -879,7 +887,7 @@ async fn http_serve_plain_http_rewrites_to_origin_form_and_strips_hop_headers() 
          Connection: keep-alive\r\nKeep-Alive: timeout=5\r\nX-Custom: kept\r\nContent-Length: 4\r\n\r\nBODY"
     );
     let (res, _client) = http_req(&node("http://u:password-123@:0"), req.as_bytes()).await;
-    let (_c, _u, target) = res.unwrap();
+    let target = res.unwrap().target;
     assert_eq!(target, up_addr);
     let (head, body) = within(upstream).await.unwrap();
     assert!(head.starts_with("POST /p/a?q=1 HTTP/1.1\r\n"), "{head}");
@@ -996,7 +1004,12 @@ async fn socks5_serve_connect_success_and_tunnel() {
     input.push(0);
     encode_addr(&mut input, &echo).unwrap();
     let (res, mut c) = socks_req(&node("socks5://u:password-123@:0"), &input).await;
-    let (mut s, mut u, target) = res.unwrap();
+    let Session {
+        client: mut s,
+        upstream: mut u,
+        target,
+        ..
+    } = res.unwrap();
     assert_eq!(target, echo);
     tokio::spawn(async move { copy_bidirectional_with_sizes(&mut s, &mut u, COPY_BUF, COPY_BUF).await });
     assert_eq!(read_n(&mut c, 14).await, [5, 2, 1, 0, 5, 0, 0, 1, 0, 0, 0, 0, 0, 0]);
@@ -1021,6 +1034,407 @@ async fn socks5_serve_unreachable_target_replies_5() {
     let (res, mut c) = socks_req(&node("socks5://:0"), &input).await;
     assert!(res.is_err());
     assert_eq!(read_n(&mut c, 12).await, [5, 0, 5, 5, 0, 1, 0, 0, 0, 0, 0, 0]);
+}
+
+// ---------- rules, destination policy, users, limits ----------
+
+/// A file in the temp directory, removed on drop.
+struct TempFile(std::path::PathBuf);
+
+impl TempFile {
+    fn new(content: &str) -> TempFile {
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let p = env::temp_dir().join(format!("ghost-proxy-unit-{}-{n}", std::process::id()));
+        std::fs::write(&p, content).unwrap();
+        TempFile(p)
+    }
+    fn path(&self) -> String {
+        self.0.display().to_string()
+    }
+}
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn ip(s: &str) -> IpAddr {
+    s.parse().unwrap()
+}
+
+#[test]
+fn rules_match_addresses_networks_and_keywords() {
+    let r = Rules::parse("1.2.3.4, 10.0.0.0/8,2001:db8::/32,[2001:db9::1],private").unwrap();
+    assert!(!r.whitelist);
+    for hit in [
+        "1.2.3.4",
+        "10.255.0.1",
+        "2001:db8::42",
+        "2001:db9::1",
+        "192.168.1.1",
+        "172.31.255.255",
+        "fd12::1",
+    ] {
+        assert!(r.hit_ip(ip(hit)), "{hit}");
+    }
+    for miss in ["1.2.3.5", "11.0.0.1", "2001:db9::2", "172.32.0.1", "8.8.8.8"] {
+        assert!(!r.hit_ip(ip(miss)), "{miss}");
+    }
+    // IPv4-mapped IPv6 is the IPv4 address
+    assert!(r.hit_ip(ip("::ffff:10.1.2.3")));
+    assert!(r.hit_host("[::ffff:1.2.3.4]") && r.hit_host("1.2.3.4") && !r.hit_host("1.2.3.5"));
+    // /0 matches its whole family only
+    let all4 = Rules::parse("0.0.0.0/0").unwrap();
+    assert!(all4.hit_ip(ip("8.8.8.8")) && !all4.hit_ip(ip("::1")));
+}
+
+#[test]
+fn rules_match_domain_names() {
+    let r = Rules::parse("exact.com,*.sub.com,.both.com").unwrap();
+    assert!(r.hit_host("exact.com") && r.hit_host("EXACT.com.") && !r.hit_host("a.exact.com"));
+    assert!(r.hit_host("a.sub.com") && r.hit_host("a.b.sub.com") && !r.hit_host("sub.com"));
+    assert!(r.hit_host("both.com") && r.hit_host("x.both.com"));
+    assert!(
+        !r.hit_host("notboth.com") && !r.hit_host("xexact.com"),
+        "suffix must start at a dot"
+    );
+}
+
+#[test]
+fn rules_parse_whitelists_files_and_errors() {
+    assert!(Rules::parse("~10.0.0.0/8").unwrap().whitelist);
+    let f = TempFile::new("# comment\n10.0.0.0/8\n\n  example.com  \n*.lan, 192.168.0.1\n");
+    let r = Rules::parse(&f.path()).unwrap();
+    assert!(
+        r.hit_ip(ip("10.1.1.1")) && r.hit_host("example.com") && r.hit_host("nas.lan") && r.hit_ip(ip("192.168.0.1"))
+    );
+    assert!(Rules::parse(&format!("~{}", f.path())).unwrap().whitelist);
+    // relative paths too (tests run in the package root)
+    let rel = format!("./target/ghost-proxy-rules-{}", std::process::id());
+    std::fs::write(&rel, "example.org\n").unwrap();
+    let parsed = Rules::parse(&rel);
+    let _ = std::fs::remove_file(&rel);
+    assert!(parsed.unwrap().hit_host("example.org"));
+    assert!(
+        Rules::parse("../nonexistent-rules")
+            .unwrap_err()
+            .contains("../nonexistent-rules")
+    );
+    for (bad, msg) in [
+        ("10.0.0.0/33", "bad prefix length"),
+        ("::/129", "bad prefix length"),
+        ("10.0.0.0/x", "bad prefix length"),
+        ("example.com/8", "bad rule"),
+        ("bad rule", "bad rule"),
+        ("a*b.com", "bad rule"),
+        ("*.", "bad rule"),
+        (".", "bad rule"),
+        ("", "empty rule list"),
+        ("~", "empty rule list"),
+        ("/nonexistent/rules", "/nonexistent/rules"),
+    ] {
+        let e = Rules::parse(bad).unwrap_err();
+        assert!(e.contains(msg), "{bad:?}: {e}");
+    }
+}
+
+#[test]
+fn local_addresses_cover_the_proxy_host_and_cloud_metadata() {
+    for local in [
+        "127.0.0.1",
+        "127.9.9.9",
+        "::1",
+        "0.0.0.0",
+        "0.1.2.3",
+        "::",
+        "169.254.169.254",
+        "fe80::1",
+        "::ffff:127.0.0.1",
+        "fd00:ec2::254",
+        "100.100.100.200",
+    ] {
+        assert!(is_local(ip(local)), "{local}");
+    }
+    for public in [
+        "8.8.8.8",
+        "10.0.0.1",
+        "192.168.1.1",
+        "2001:db8::1",
+        "fd00:ec2::253",
+        "100.100.100.201",
+    ] {
+        assert!(!is_local(ip(public)), "{public}");
+    }
+}
+
+#[test]
+fn policy_combines_local_denial_and_bypass_rules() {
+    let open = Policy::default();
+    assert!(open.allows("localhost", Some(ip("127.0.0.1"))));
+    let local = Policy {
+        deny_local: true,
+        bypass: None,
+    };
+    assert!(!local.allows("localhost", Some(ip("127.0.0.1"))));
+    assert!(local.allows("example.com", Some(ip("93.184.216.34"))));
+    assert!(
+        local.allows("127.0.0.1", None),
+        "through a chain the last hop decides about its own host"
+    );
+
+    let black = Policy {
+        deny_local: true,
+        bypass: Some(Rules::parse("blocked.com,10.0.0.0/8").unwrap()),
+    };
+    assert!(!black.allows("blocked.com", None) && !black.allows("blocked.com", Some(ip("8.8.8.8"))));
+    assert!(
+        !black.allows("rebind.evil", Some(ip("10.0.0.5"))),
+        "a name resolving into a denied network"
+    );
+    assert!(black.allows("ok.com", Some(ip("8.8.8.8"))) && black.allows("ok.com", None));
+
+    let white = Policy {
+        deny_local: false,
+        bypass: Some(Rules::parse("~.corp.com,10.0.0.0/8").unwrap()),
+    };
+    assert!(white.allows("git.corp.com", None) && white.allows("git.corp.com", Some(ip("8.8.8.8"))));
+    assert!(
+        white.allows("intranet", Some(ip("10.1.1.1"))),
+        "a name resolving into an allowed network"
+    );
+    assert!(
+        !white.allows("intranet", None),
+        "names cannot be resolved here when going through a chain"
+    );
+    assert!(!white.allows("example.com", Some(ip("8.8.8.8"))));
+}
+
+#[test]
+fn admission_rules() {
+    let black = Rules::parse("203.0.113.0/24").unwrap();
+    assert!(!black.admits(ip("203.0.113.7")) && black.admits(ip("198.51.100.1")));
+    let white = Rules::parse("~203.0.113.0/24").unwrap();
+    assert!(white.admits(ip("203.0.113.7")) && !white.admits(ip("198.51.100.1")));
+    assert!(white.admits(ip("::ffff:203.0.113.7")));
+}
+
+#[test]
+fn parse_proxy_listeners_deny_local_by_default() {
+    for s in [":1", "http://:1", "socks5://:1", "https://:1"] {
+        assert!(Node::parse(s).unwrap().policy.deny_local, "{s}");
+    }
+    assert!(!Node::parse("http://:1?allowLocal=true").unwrap().policy.deny_local);
+    assert!(Node::parse("http://:1?allowLocal=0").unwrap().policy.deny_local);
+    assert!(
+        !Node::parse("tcp://:1/h:2").unwrap().policy.deny_local,
+        "forward targets are chosen by the admin"
+    );
+}
+
+#[test]
+fn parse_limits_and_parameter_errors() {
+    let n =
+        Node::parse("http://:1?limiter.in=1MB&limiter.out=512KiB&limiter.conn.in=10k&limiter.conn.out=100&climiter=3")
+            .unwrap();
+    assert!(n.limits.listener_in.is_some() && n.limits.listener_out.is_some());
+    assert_eq!((n.limits.conn_in, n.limits.conn_out), (Some(10 << 10), Some(100)));
+    assert_eq!(n.limits.conns.unwrap().available_permits(), 3);
+    assert_eq!(
+        n.keys,
+        [
+            "limiter.in",
+            "limiter.out",
+            "limiter.conn.in",
+            "limiter.conn.out",
+            "climiter"
+        ]
+    );
+    for (bad, msg) in [
+        ("http://:1?climiter=1&climiter=2", "given twice"),
+        ("http://:1?climiter=0", "positive number"),
+        ("http://:1?climiter=x", "positive number"),
+        ("http://:1?limiter.in=0", "bad size"),
+        ("http://:1?limiter.in=1TB", "bad size"),
+        ("http://:1?limiter.out=99999999999999999999", "bad size"),
+        ("http://:1?allowLocal=yes", "not true or false"),
+        ("http://:1?admission=", "empty rule list"),
+    ] {
+        let e = Node::parse(bad).unwrap_err();
+        assert!(e.contains(msg), "{bad}: {e}");
+    }
+}
+
+#[test]
+fn parse_size_units() {
+    for (v, n) in [
+        ("100", 100),
+        ("100B", 100),
+        ("2k", 2048),
+        ("2KB", 2048),
+        ("2KiB", 2048),
+        ("3MB", 3 << 20),
+        ("1G", 1 << 30),
+    ] {
+        assert_eq!(parse_size(v), Ok(n), "{v}");
+    }
+    for bad in ["", "MB", "1.5MB", "-1", "0", "10 MB", "1XB"] {
+        assert!(parse_size(bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn auth_file_adds_users() {
+    let f = TempFile::new("# user password\nalice correct-horse-battery\n\nbob p#ss-word-with-hash\n");
+    let n = node(&format!("http://carol:password-carol@:1?authFile={}", f.path()));
+    let names: Vec<&str> = n.users.iter().map(|(u, _)| u.as_str()).collect();
+    assert_eq!(names, ["carol", "alice", "bob"]);
+    assert_eq!(n.user_by_password(b"bob", b"p#ss-word-with-hash"), Some("bob"));
+    assert_eq!(
+        n.user_by_password(b"bob", b"correct-horse-battery"),
+        None,
+        "passwords are per user"
+    );
+    assert_eq!(n.user_by_token(&base64(b"alice:correct-horse-battery")), Some("alice"));
+    assert_eq!(n.user_by_token(&base64(b"alice:p#ss-word-with-hash")), None);
+    for (content, msg) in [
+        ("alice\n", ":1: expected \"user password\""),
+        ("ok pass-pass-pass\na b c\n", ":2: expected"),
+        ("# nobody\n", "no users"),
+    ] {
+        let f = TempFile::new(content);
+        let e = Node::parse(&format!("http://:1?authFile={}", f.path())).unwrap_err();
+        assert!(e.contains(msg), "{content:?}: {e}");
+    }
+}
+
+#[tokio::test]
+async fn http_and_socks5_serve_each_user_and_report_who() {
+    let f = TempFile::new("alice correct-horse-battery\nbob battery-staple-horse\n");
+    let echo = echo_server().await;
+    let n = node(&format!("http://:0?authFile={}", f.path()));
+    for (user, pass) in [("alice", "correct-horse-battery"), ("bob", "battery-staple-horse")] {
+        let tok = base64(format!("{user}:{pass}").as_bytes());
+        let req = format!("CONNECT {echo} HTTP/1.1\r\nProxy-Authorization: Basic {tok}\r\n\r\n");
+        let (res, _c) = http_req(&n, req.as_bytes()).await;
+        assert_eq!(res.unwrap().user.as_deref(), Some(user));
+
+        let mut input = vec![5, 1, 2];
+        input.extend(userpass(user, pass));
+        input.extend([5, 1, 0, 1, 127, 0, 0, 1]);
+        input.extend(echo.rsplit(':').next().unwrap().parse::<u16>().unwrap().to_be_bytes());
+        let (res, _c) = socks_req(&n, &input).await;
+        assert_eq!(res.unwrap().user.as_deref(), Some(user));
+    }
+    let tok = base64(b"alice:battery-staple-horse");
+    let req = format!("CONNECT {echo} HTTP/1.1\r\nProxy-Authorization: Basic {tok}\r\n\r\n");
+    let (res, _c) = http_req(&n, req.as_bytes()).await;
+    assert_eq!(res.err().unwrap().kind(), io::ErrorKind::PermissionDenied);
+}
+
+#[tokio::test]
+async fn proxies_refuse_their_own_host_with_403_and_socks5_code_2() {
+    let echo = echo_server().await;
+    let mut n = node("http://u:password-123@:0");
+    n.policy.deny_local = true;
+    for target in [echo.clone(), echo.replace("127.0.0.1", "localhost")] {
+        let req = format!("CONNECT {target} HTTP/1.1\r\n{AUTH}\r\n\r\n");
+        let (res, client) = http_req(&n, req.as_bytes()).await;
+        let e = res.err().unwrap();
+        assert!(
+            is_denied(&e) && e.kind() != io::ErrorKind::PermissionDenied,
+            "not an auth failure: {e}"
+        );
+        assert!(
+            read_to_string(client).await.starts_with("HTTP/1.1 403 Forbidden\r\n"),
+            "{target}"
+        );
+    }
+    let mut input = vec![5, 1, 2];
+    input.extend(userpass("u", "password-123"));
+    input.extend([5, 1, 0, 1, 127, 0, 0, 1]);
+    input.extend(echo.rsplit(':').next().unwrap().parse::<u16>().unwrap().to_be_bytes());
+    let (res, mut client) = socks_req(&n, &input).await;
+    assert!(is_denied(&res.err().unwrap()));
+    assert_eq!(read_n(&mut client, 4).await, [5, 2, 1, 0]);
+    assert_eq!(
+        read_n(&mut client, 2).await,
+        [5, 2],
+        "reply code 2: not allowed by ruleset"
+    );
+}
+
+#[tokio::test]
+async fn bypass_rules_refuse_targets_by_name_before_dialing_a_chain() {
+    let policy = Policy {
+        deny_local: false,
+        bypass: Some(Rules::parse("*.blocked.test").unwrap()),
+    };
+    // the hop is a closed port: a denied target is refused without trying to reach it
+    let hop = node(&format!("http://{}", closed_port().await));
+    let e = within(dial(std::slice::from_ref(&hop), "a.blocked.test:443", &policy))
+        .await
+        .err()
+        .unwrap();
+    assert!(is_denied(&e), "{e}");
+    let e = within(dial(&[hop], "ok.test:443", &policy)).await.err().unwrap();
+    assert!(!is_denied(&e), "{e}");
+}
+
+#[test]
+fn bucket_paces_to_its_rate() {
+    let b = Bucket::new(1000);
+    assert_eq!(b.take(1000), Duration::ZERO, "one second's burst is free");
+    let wait = b.take(500);
+    assert!(
+        wait > Duration::from_millis(450) && wait <= Duration::from_millis(500),
+        "{wait:?}"
+    );
+    let wait = b.take(500);
+    assert!(
+        wait > Duration::from_millis(950) && wait <= Duration::from_secs(1),
+        "{wait:?}"
+    );
+    // it refills at the rate, up to one second's worth
+    let b = Bucket::new(10_000);
+    b.take(10_000);
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(b.take(1_000), Duration::ZERO, "~2000 bytes came back");
+    std::thread::sleep(Duration::from_millis(1_200));
+    let wait = b.take(11_000);
+    assert!(
+        wait > Duration::from_millis(50) && wait <= Duration::from_millis(100),
+        "capped at a second: {wait:?}"
+    );
+}
+
+#[tokio::test]
+async fn relay_limits_bandwidth_and_keeps_data_intact() {
+    let (mut client, c) = duplex(1 << 20);
+    let (u, mut upstream) = duplex(1 << 20);
+    let limits = Limits {
+        conn_in: Some(200 << 10),
+        ..Default::default()
+    };
+    let relayed = tokio::spawn(async move { relay(Box::new(c), Box::new(u), &limits).await });
+    let data: Vec<u8> = (0..400u32 << 10).map(|i| (i % 251) as u8).collect();
+    let start = Instant::now();
+    let sent = data.clone();
+    tokio::spawn(async move {
+        client.write_all(&sent).await.unwrap();
+        client.shutdown().await.unwrap();
+        client // keep the read side open
+    });
+    let mut got = Vec::new();
+    within(upstream.read_to_end(&mut got)).await.unwrap();
+    let took = start.elapsed();
+    assert!(got == data, "data intact");
+    // 200 KiB free burst, then 200 KiB at 200 KiB/s
+    assert!(took >= Duration::from_millis(800), "took {took:?}");
+    drop(upstream);
+    let (up, down) = within(relayed).await.unwrap().unwrap();
+    assert_eq!((up, down), (400 << 10, 0));
 }
 
 // ---------- listeners over real TCP ----------
@@ -1100,15 +1514,17 @@ async fn tcp_forward_to_unreachable_target_closes_the_client() {
 async fn chain_reports_a_refusing_hop() {
     let _l = LOOPBACK.read().await;
     let http = spawn("http://u:p@:0", &[]).await;
-    let e = dial(&[node(&format!("http://u:wrong@{http}"))], "h:1")
-        .await
-        .err()
-        .unwrap();
+    let e = within(dial(
+        &[node(&format!("http://u:wrong@{http}"))],
+        "h:1",
+        &Policy::default(),
+    ))
+    .await
+    .err()
+    .unwrap();
     assert!(e.to_string().contains("407"), "{e}");
-    let e = dial(&[node(&format!("http://{}", closed_port().await))], "h:1")
-        .await
-        .err()
-        .unwrap();
+    let closed = node(&format!("http://{}", closed_port().await));
+    let e = within(dial(&[closed], "h:1", &Policy::default())).await.err().unwrap();
     assert_eq!(e.kind(), io::ErrorKind::ConnectionRefused);
 }
 
@@ -1176,6 +1592,47 @@ async fn handshake_limit_drops_extra_connections_from_one_client() {
 }
 
 // ---------- TLS ----------
+
+#[tokio::test]
+async fn admission_drops_clients_before_the_handshake() {
+    let _l = LOOPBACK.read().await;
+    let echo = echo_server().await;
+    let refused = spawn("http://u:password-123@:0?admission=127.0.0.0/8", &[]).await;
+    let mut s = TcpStream::connect(&refused).await.unwrap();
+    let mut b = [0u8; 1];
+    assert_eq!(within(s.read(&mut b)).await.unwrap(), 0, "closed without a word");
+    let admitted = spawn("http://u:password-123@:0?admission=~127.0.0.1", &[]).await;
+    let hop = node(&format!("http://u:password-123@{admitted}"));
+    let mut s = within(dial(&[hop], &echo, &Policy::default())).await.unwrap();
+    echo_roundtrip(&mut s, b"in").await;
+}
+
+#[tokio::test]
+async fn climiter_caps_concurrent_connections_per_listener() {
+    let _l = LOOPBACK.read().await;
+    let echo = echo_server().await;
+    let proxy = spawn("http://u:password-123@:0?climiter=1", &[]).await;
+    let hop = node(&format!("http://u:password-123@{proxy}"));
+    let mut first = within(dial(std::slice::from_ref(&hop), &echo, &Policy::default()))
+        .await
+        .unwrap();
+    echo_roundtrip(&mut first, b"1").await;
+    let mut s = TcpStream::connect(&proxy).await.unwrap();
+    let mut b = [0u8; 1];
+    assert_eq!(within(s.read(&mut b)).await.unwrap(), 0, "the second one is closed");
+    drop(first);
+    // the slot frees once the first connection ends
+    let mut ok = false;
+    for _ in 0..50 {
+        if let Ok(mut s) = within(dial(std::slice::from_ref(&hop), &echo, &Policy::default())).await {
+            echo_roundtrip(&mut s, b"2").await;
+            ok = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(ok, "slot was released");
+}
 
 #[cfg(feature = "tls")]
 mod tls_tests {
@@ -1266,12 +1723,12 @@ mod tls_tests {
         let https = spawn(&c.listener("https://u:p@"), &[]).await;
         let mut no_ca = node(&format!("https://u:p@{}", local(&https)));
         tls::setup_client(&mut no_ca).unwrap();
-        let e = within(dial(&[no_ca], "h:1")).await.err().unwrap();
+        let e = within(dial(&[no_ca], "h:1", &Policy::default())).await.err().unwrap();
         assert!(e.to_string().contains("invalid peer certificate"), "{e}");
         // the certificate names "localhost", not 127.0.0.1
         let mut by_ip = node(&format!("https://u:p@{https}?caFile={}", c.cert));
         tls::setup_client(&mut by_ip).unwrap();
-        let e = within(dial(&[by_ip], "h:1")).await.err().unwrap();
+        let e = within(dial(&[by_ip], "h:1", &Policy::default())).await.err().unwrap();
         assert!(e.to_string().contains("invalid peer certificate"), "{e}");
     }
 
@@ -1330,6 +1787,33 @@ mod tls_tests {
         assert_eq!(hop.client_tls.unwrap().alpn_protocols, [b"http/1.1".to_vec()]);
     }
 
+    #[tokio::test]
+    async fn mutual_tls_requires_a_client_certificate_signed_by_ca_file() {
+        let _l = LOOPBACK.read().await;
+        let (server, client) = (TestCert::new(&["localhost"]), TestCert::new(&["client"]));
+        let echo = echo_server().await;
+        let listen = format!("{}&caFile={}", server.listener("https://u:password-123@"), client.cert);
+        let proxy = local(&spawn(&listen, &[]).await);
+        let hop = |extra: &str| {
+            let mut n = node(&format!("https://u:password-123@{proxy}?caFile={}{extra}", server.cert));
+            tls::setup_client(&mut n).unwrap();
+            n
+        };
+        let mut s = within(dial(
+            &[hop(&format!("&certFile={}&keyFile={}", client.cert, client.key))],
+            &echo,
+            &Policy::default(),
+        ))
+        .await
+        .unwrap();
+        echo_roundtrip(&mut s, b"mtls").await;
+        // without a certificate, or with one the listener's caFile did not sign
+        assert!(within(dial(&[hop("")], &echo, &Policy::default())).await.is_err());
+        let stranger = TestCert::new(&["client"]);
+        let with_stranger = hop(&format!("&certFile={}&keyFile={}", stranger.cert, stranger.key));
+        assert!(within(dial(&[with_stranger], &echo, &Policy::default())).await.is_err());
+    }
+
     #[test]
     fn tls_setup_errors() {
         let c = TestCert::new(&["localhost"]);
@@ -1339,10 +1823,10 @@ mod tls_tests {
         assert!(server_err(format!("https://:0?certFile={}", c.cert)).contains("needs certFile= and keyFile="));
         assert!(
             server_err(format!(
-                "https://:0?certFile={}&keyFile={}&caFile={}",
-                c.cert, c.key, c.cert
+                "https://:0?certFile={}&keyFile={}&caFile=/nonexistent.pem",
+                c.cert, c.key
             ))
-            .contains("no caFile")
+            .contains("/nonexistent.pem")
         );
         assert!(
             server_err(format!("https://:0?certFile=/nonexistent.pem&keyFile={}", c.key)).contains("/nonexistent.pem")
@@ -1358,7 +1842,8 @@ mod tls_tests {
         // a key that does not belong to the certificate
         let other = TestCert::new(&["localhost"]);
         assert!(!server_err(format!("https://:0?certFile={}&keyFile={}", c.cert, other.key)).is_empty());
-        assert!(client_err(format!("https://h:1?certFile={}", c.cert)).contains("only caFile"));
+        assert!(client_err(format!("https://h:1?certFile={}", c.cert)).contains("go together"));
+        assert!(client_err(format!("https://h:1?keyFile={}", c.key)).contains("go together"));
         assert!(client_err(format!("https://h:1?caFile={empty}")).contains("no certificates"));
         assert!(client_err("https://h:1?caFile=/nonexistent.pem".into()).contains("/nonexistent.pem"));
     }

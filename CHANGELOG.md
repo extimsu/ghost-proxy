@@ -13,13 +13,32 @@ All notable changes to this project are documented here. The format follows
 - An upstream HTTP proxy's CONNECT response head is limited to 16 KiB exactly, matching
   the limit on incoming requests (it allowed one extra byte).
 
+### Security
+
+- **Proxy listeners no longer let clients reach the proxy host itself**: its loopback and
+  link-local addresses and the cloud metadata service (`169.254.169.254`, `fd00:ec2::254`,
+  `100.100.100.200`). Names are resolved and checked before dialling, so DNS rebinding cannot get
+  around it. Add `allowLocal=true` to a listener to restore the old behaviour.
+
 ### Changed
 
 - The `listening` log line shows the bound address, so `-L :0` reports the port the OS
   picked.
+- The connection log line names the user who logged in.
+- Parameters that would have no effect where they are given, or that are given twice, are an
+  error instead of being ignored.
 
 ### Added
 
+- `bypass=` destination rules on proxy listeners: addresses, networks, `private`, names,
+  `*.sub` and `.domain` wildcards, rule files; `~` for a whitelist. Refused destinations get
+  `403` / SOCKS5 reply `0x02`.
+- `admission=` client address rules on every listener.
+- `authFile=`: several users per listener, in gost's `user password` file format.
+- Bandwidth limits `limiter.in`, `limiter.out` (whole listener) and `limiter.conn.in`,
+  `limiter.conn.out` (per connection); `climiter=` caps connections per listener.
+- Mutual TLS: `caFile=` on a TLS listener requires client certificates; `certFile=` and
+  `keyFile=` on a TLS chain node present one.
 - Unit tests for parsing, auth, lockout, both protocols in each direction and TLS, plus
   tests that run the compiled binary.
 

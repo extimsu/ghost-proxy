@@ -68,10 +68,15 @@ traffic is HTTPS.
 **What it protects against:**
 
 - **Unauthorised use:** every proxy listener requires a username and a password of at least 12
-  characters. The proxy does not start without them. Credentials are compared in constant time,
+  characters. The proxy does not start without them. `admission=` and client certificates
+  (`caFile=` on a TLS listener) can add a second requirement. Credentials are compared in constant time,
   so response timing reveals neither how much of a guess was correct nor the password length.
 - **Online password guessing:** 5 wrong attempts from one IP (or IPv6 /64) lock it out for 60
   seconds after its last attempt.
+- **Reaching the proxy host through the proxy:** clients cannot connect to its loopback or
+  link-local addresses or the cloud metadata service, so a stolen password does not expose
+  services bound to `127.0.0.1` or the instance's cloud credentials. Names are resolved and checked
+  before dialling, which also defeats DNS rebinding. `bypass=` extends this to any network or name.
 - **Request smuggling:** plain-HTTP request heads with bare CR, NUL or folded lines are rejected
   before anything is forwarded.
 - **Eavesdropping and man-in-the-middle:** TLS 1.3 listeners and TLS chain hops. Chain hops always
@@ -99,8 +104,9 @@ traffic is HTTPS.
   unfinished handshakes, but 32 or more attacking addresses together can still fill the 4096
   slots for up to 30 seconds at a time.
 - **`tcp://` forwards.** These have no authentication at all.
-- **Abuse by authorised users.** There are no destination allow-lists or rate limits. A client with valid credentials can reach anything the proxy can, including services on
-  the proxy host's internal network.
+- **Abuse by authorised users, unless you limit it.** By default an authorised client can reach
+  everything except the proxy host itself, including the host's private network, and use all the
+  bandwidth. Use `bypass=private` (or a whitelist) and `limiter.*` / `climiter=` to narrow that down.
 
 ## Differences from go-gost
 

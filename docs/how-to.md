@@ -10,6 +10,11 @@ Without Docker, pass the same flags to the binary: `ghost-proxy -L … -F …`.
 - [Run HTTP and SOCKS5 on a single port](#run-http-and-socks5-on-a-single-port)
 - [Chain through upstream proxies](#chain-through-upstream-proxies)
 - [Forward a TCP port](#forward-a-tcp-port)
+- [Give each person their own password](#give-each-person-their-own-password)
+- [Allow only some client addresses](#allow-only-some-client-addresses)
+- [Control which destinations clients reach](#control-which-destinations-clients-reach)
+- [Limit bandwidth and connections](#limit-bandwidth-and-connections)
+- [Require client certificates (mutual TLS)](#require-client-certificates-mutual-tls)
 - [Keep passwords out of docker-compose.yml](#keep-passwords-out-of-docker-composeyml)
 - [Build and run without Docker](#build-and-run-without-docker)
 - [Point applications at the proxy](#point-applications-at-the-proxy)
@@ -156,6 +161,95 @@ command: ["-L", "tcp://:2222/192.168.1.10:22", "-F", "socks5://jump.example.com:
 You can run several forwards from one container by repeating `-L`. All listeners share the same
 `-F` chain. `tcp://` listeners have no authentication: anyone who reaches the port reaches the
 destination, so keep them on `127.0.0.1` or behind a firewall.
+
+## Give each person their own password
+
+Put one `user password` pair per line in a file (the same format as gost's auth files) and pass it
+with `authFile=`. Everyone gets their own password, and the log shows who made each connection.
+
+```sh
+printf 'alice %s\nbob %s\n' "$(openssl rand -hex 16)" "$(openssl rand -hex 16)" > users
+chmod 600 users
+ghost-proxy -L 'http://:8080?authFile=users'
+# 203.0.113.5:51000 alice -> http://0.0.0.0:8080 -> example.com:443
+```
+
+With Docker, mount the file read-only (`-v ./users:/etc/ghost/users:ro`) and use
+`authFile=/etc/ghost/users`. To revoke a user, delete the line and restart the proxy.
+
+## Allow only some client addresses
+
+`admission=` closes connections from other addresses before reading a byte. With `~`, it is a
+whitelist:
+
+```sh
+ghost-proxy -L 'https://:8443?certFile=cert.pem&keyFile=key.pem&admission=~203.0.113.0/24,2001:db8::/32'
+```
+
+Without `~` it is a blacklist: `admission=198.51.100.7`. A firewall does the same job one layer
+lower. `admission=` is for when you do not control the firewall, or want the rule next to the
+proxy configuration.
+
+## Control which destinations clients reach
+
+By default, clients cannot reach the proxy host itself: its loopback services, link-local addresses
+and the cloud metadata service (`169.254.169.254`). Everything else is allowed. To change that:
+
+| Goal | Listener parameter |
+|---|---|
+| Also keep clients out of private networks | `bypass=private` |
+| Block some sites | `bypass=.facebook.com,.tiktok.com` |
+| Allow only some destinations | `bypass=~.corp.example.com,10.20.0.0/16` |
+| Let clients reach services on the proxy host (e.g. a local web UI) | `allowLocal=true` |
+| Keep a long list in a file | `bypass=/etc/ghost/bypass.txt` (one rule per line) |
+
+```sh
+ghost-proxy -L 'http://:8080?bypass=private,.ads.example' -L 'socks5://127.0.0.1:1080?allowLocal=true'
+curl -s -o /dev/null -w '%{http_code}\n' -x http://alice:...@127.0.0.1:8080 http://192.168.1.1/   # 403
+```
+
+Names are checked against what they resolve to, so a public name pointing at a private address
+is refused as well. See [Destination policy](reference.md#destination-policy).
+
+## Limit bandwidth and connections
+
+```sh
+# the whole listener at most 50 MB/s down, 10 MB/s up; each connection at most 5 MB/s down;
+# at most 200 connections at once
+ghost-proxy -L 'http://:8080?limiter.out=50MB&limiter.in=10MB&limiter.conn.out=5MB&climiter=200'
+```
+
+`in` is what clients send (uploads), `out` what they receive (downloads). Units are powers of
+1024 per second. Connections over `climiter` are closed at once, so clients can retry.
+
+## Require client certificates (mutual TLS)
+
+With `caFile=` on a TLS listener, clients must present a certificate signed by that CA, in
+addition to the password. A stolen password alone is no longer enough.
+
+1. Make a CA and a client certificate:
+
+   ```sh
+   openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 3650 \
+     -subj /CN=ghost-ca -keyout ca.key -out ca.pem
+   openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj /CN=laptop \
+     -keyout client.key -out client.csr
+   openssl x509 -req -in client.csr -CA ca.pem -CAkey ca.key -days 825 \
+     -extfile <(printf 'extendedKeyUsage=clientAuth') -out client.pem
+   ```
+
+2. Require it on the server:
+
+   ```sh
+   ghost-proxy -L 'https://:8443?certFile=cert.pem&keyFile=key.pem&caFile=ca.pem'
+   ```
+
+3. Present it from a client: another Ghost-Proxy as a chain hop, or curl:
+
+   ```sh
+   ghost-proxy -L 127.0.0.1:8080 -F 'https://alice:...@proxy.example.com:8443?certFile=client.pem&keyFile=client.key'
+   curl --proxy-cert client.pem --proxy-key client.key -x https://alice:...@proxy.example.com:8443 https://example.com
+   ```
 
 ## Keep passwords out of docker-compose.yml
 

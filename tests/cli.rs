@@ -152,12 +152,12 @@ fn tls_option_errors() {
     fails_with(
         &["-L", "http://:1?certFile=/c&keyFile=/k"],
         Some(AUTH),
-        "certFile/keyFile need a TLS scheme",
+        "certFile/keyFile/caFile need a TLS scheme",
     );
     fails_with(
         &["-L", ":1", "-F", "http://h:1?caFile=/c"],
         Some(AUTH),
-        "caFile needs a TLS scheme",
+        "certFile/keyFile/caFile need a TLS scheme",
     );
     fails_with(&["-L", "https://:1?certfile=/c"], Some(AUTH), "unknown parameter");
     if cfg!(feature = "tls") {
@@ -202,6 +202,94 @@ fn credential_length_limits_are_exact() {
 }
 
 #[test]
+fn parameters_are_checked_where_they_are_used() {
+    fails_with(
+        &["-L", "tcp://:1/h:2?bypass=10.0.0.0/8"],
+        None,
+        "bypass= is not valid on tcp:// listeners",
+    );
+    fails_with(
+        &["-L", "tcp://:1/h:2?allowLocal=true"],
+        None,
+        "allowLocal= is not valid on tcp:// listeners",
+    );
+    fails_with(
+        &["-L", ":1", "-F", "http://h:1?admission=1.2.3.4"],
+        Some(AUTH),
+        "admission= is not valid on chain nodes",
+    );
+    fails_with(
+        &["-L", ":1", "-F", "http://h:1?limiter.in=1MB"],
+        Some(AUTH),
+        "limiter.in= is not valid on chain nodes",
+    );
+    fails_with(&["-L", "http://:1?bypass=10.0.0.0/33"], Some(AUTH), "bad prefix length");
+    fails_with(&["-L", "http://:1?admission=bad/rule"], Some(AUTH), "bad rule");
+    fails_with(
+        &["-L", "http://:1?climiter=0"],
+        Some(AUTH),
+        "climiter: must be a positive number",
+    );
+    fails_with(&["-L", "http://:1?limiter.in=fast"], Some(AUTH), "bad size");
+    fails_with(&["-L", "http://:1?allowLocal=yes"], Some(AUTH), "is not true or false");
+    fails_with(&["-L", "http://:1?climiter=1&climiter=2"], Some(AUTH), "given twice");
+    fails_with(
+        &["-L", "http://:1?bypass=/nonexistent/rules.txt"],
+        Some(AUTH),
+        "/nonexistent/rules.txt",
+    );
+}
+
+/// A file in the temp directory, removed on drop.
+struct TempFile(std::path::PathBuf);
+
+impl TempFile {
+    fn new(name: &str, content: &str) -> TempFile {
+        let p = std::env::temp_dir().join(format!("ghost-proxy-cli-{}-{name}", std::process::id()));
+        std::fs::write(&p, content).unwrap();
+        TempFile(p)
+    }
+    fn path(&self) -> &str {
+        self.0.to_str().unwrap()
+    }
+}
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+#[test]
+fn auth_file_users_are_validated() {
+    let taken = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = taken.local_addr().unwrap();
+    let with = |f: &TempFile| format!("http://{addr}?authFile={}", f.path());
+    let ok = TempFile::new(
+        "ok",
+        "# user password\nalice correct-horse-battery\nbob p#ss-with-hash\n",
+    );
+    fails_with(&["-L", &with(&ok)], None, "bind 127.0.0.1:"); // valid: got as far as bind
+    let short = TempFile::new("short", "alice correct-horse-battery\nbob short\n");
+    fails_with(
+        &["-L", &with(&short)],
+        None,
+        "password must be 12-255 bytes (user \"bob\")",
+    );
+    let twice = TempFile::new("twice", "alice correct-horse-battery\nalice correct-horse-battery\n");
+    fails_with(&["-L", &with(&twice)], None, "user \"alice\" is listed twice");
+    let bad = TempFile::new("bad", "alice\n");
+    fails_with(&["-L", &with(&bad)], None, ":1: expected \"user password\"");
+    let empty = TempFile::new("empty", "# nobody\n");
+    fails_with(&["-L", &with(&empty)], None, "no users");
+    fails_with(
+        &["-L", "http://:1?authFile=/nonexistent/users"],
+        None,
+        "/nonexistent/users",
+    );
+}
+
+#[test]
 fn bind_failure_exits_2() {
     let taken = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = taken.local_addr().unwrap().to_string();
@@ -225,7 +313,17 @@ fn tcp_forward_needs_no_credentials() {
 #[test]
 fn proxies_traffic_logs_it_and_stops_cleanly_on_sigterm() {
     let echo = echo_server();
-    let (mut child, logs, addrs) = start(&["-L", "http://127.0.0.1:0", "-L", "socks5://127.0.0.1:0"], Some(AUTH));
+    let (mut child, logs, addrs) = start(
+        &[
+            "-L",
+            "http://127.0.0.1:0?allowLocal=true",
+            "-L",
+            "socks5://127.0.0.1:0",
+            "-L",
+            "http://127.0.0.1:0",
+        ],
+        Some(AUTH),
+    );
     let (http, socks) = (&addrs[0], &addrs[1]);
     assert!(!http.ends_with(":0"), "the log shows the port the OS assigned: {http}");
 
@@ -244,7 +342,7 @@ fn proxies_traffic_logs_it_and_stops_cleanly_on_sigterm() {
     s.read_exact(&mut buf).unwrap();
     assert_eq!(&buf, b"hello");
     let line = logs.recv_timeout(Duration::from_secs(5)).unwrap();
-    assert!(line.contains(&format!("-> http://{http} -> {echo}")), "{line}");
+    assert!(line.contains(&format!(" alice -> http://{http} -> {echo}")), "{line}");
 
     // wrong password is refused and logged
     let mut s = TcpStream::connect(socks).unwrap();
@@ -256,6 +354,18 @@ fn proxies_traffic_logs_it_and_stops_cleanly_on_sigterm() {
     assert_eq!(reply, [5, 2, 1, 1]);
     let line = logs.recv_timeout(Duration::from_secs(5)).unwrap();
     assert!(line.ends_with("socks5: authentication failed"), "{line}");
+
+    // without allowLocal=true a proxy does not reach its own host
+    let mut s = TcpStream::connect(&addrs[2]).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    write!(
+        s,
+        "CONNECT {echo} HTTP/1.1\r\nProxy-Authorization: Basic YWxpY2U6Y29ycmVjdC1ob3JzZS1iYXR0ZXJ5\r\n\r\n"
+    )
+    .unwrap();
+    assert!(read_head(&mut s).starts_with("HTTP/1.1 403 Forbidden\r\n"));
+    let line = logs.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(line.ends_with("destination not allowed"), "{line}");
     let logged: String = std::iter::from_fn(|| logs.try_recv().ok()).collect();
     assert!(
         !logged.contains("correct-horse-battery"),

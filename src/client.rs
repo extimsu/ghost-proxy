@@ -14,10 +14,40 @@ pub async fn connect(addr: &str) -> io::Result<TcpStream> {
     Ok(s)
 }
 
-pub async fn dial(chain: &[Node], target: &str) -> io::Result<Stream> {
+/// Connect to `target` directly, to an address `policy` allows. The name is resolved once
+/// and only checked addresses are dialed, so DNS rebinding cannot reach a denied one.
+pub async fn connect_allowed(target: &str, policy: &Policy) -> io::Result<TcpStream> {
+    let (host, _) = split_host_port(target).ok_or_else(|| err(format!("bad address {target}")))?;
+    let addrs: Vec<SocketAddr> = timeout(DIAL_TIMEOUT, tokio::net::lookup_host(target))
+        .await
+        .map_err(|_| err(format!("resolve {target}: timed out")))??
+        .collect();
+    let allowed: Vec<SocketAddr> = addrs
+        .iter()
+        .copied()
+        .filter(|a| policy.allows(host, Some(a.ip())))
+        .collect();
+    if allowed.is_empty() {
+        return Err(match addrs.is_empty() {
+            true => err(format!("resolve {target}: no addresses")),
+            false => denied(format!("{target}: destination not allowed")),
+        });
+    }
+    let s = timeout(DIAL_TIMEOUT, TcpStream::connect(&allowed[..]))
+        .await
+        .map_err(|_| err(format!("dial {target}: timed out")))??;
+    tune(&s);
+    Ok(s)
+}
+
+pub async fn dial(chain: &[Node], target: &str, policy: &Policy) -> io::Result<Stream> {
     let Some(first) = chain.first() else {
-        return Ok(Box::new(connect(target).await?));
+        return Ok(Box::new(connect_allowed(target, policy).await?));
     };
+    let host = split_host_port(target).map_or(target, |(h, _)| h);
+    if !policy.allows(host, None) {
+        return Err(denied(format!("{target}: destination not allowed")));
+    }
     let mut s: Stream = Box::new(connect(&first.addr).await?);
     for (i, node) in chain.iter().enumerate() {
         if let Some(cfg) = &node.client_tls {

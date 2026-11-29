@@ -8,6 +8,7 @@ mod imp {
     use std::{io, sync::Arc};
     use tokio::net::TcpStream;
     use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, pem::PemObject};
+    use tokio_rustls::rustls::server::WebPkiClientVerifier;
     use tokio_rustls::rustls::{self, ClientConfig, RootCertStore, ServerConfig};
     use tokio_rustls::{TlsAcceptor, TlsConnector};
 
@@ -24,6 +25,18 @@ mod imp {
         Ok(certs)
     }
 
+    fn load_key(path: &str) -> Result<PrivateKeyDer<'static>, String> {
+        PrivateKeyDer::from_pem_file(path).map_err(|e| format!("{path}: {e}"))
+    }
+
+    fn load_roots(path: &str) -> Result<RootCertStore, String> {
+        let mut roots = RootCertStore::empty();
+        for c in load_certs(path)? {
+            roots.add(c).map_err(|e| format!("{path}: {e}"))?;
+        }
+        Ok(roots)
+    }
+
     /// Load the listener's certificate and store the TLS config on the node.
     pub fn setup_server(n: &mut Node) -> Result<(), String> {
         n.server_tls = Some(server(n)?);
@@ -36,19 +49,22 @@ mod imp {
         Ok(())
     }
 
+    /// certFile + keyFile; caFile also requires clients to present a certificate it signed.
     fn server(n: &Node) -> Result<Server, String> {
-        let (Some(cert), Some(key), None) = (n.param("cert"), n.param("key"), n.param("ca")) else {
-            return Err(format!(
-                "{}://{} needs certFile= and keyFile= (and no caFile=)",
-                n.name(),
-                n.addr
-            ));
+        let (Some(cert), Some(key)) = (n.param("cert"), n.param("key")) else {
+            return Err(format!("{}://{} needs certFile= and keyFile=", n.name(), n.addr));
         };
-        let certs = load_certs(cert)?;
-        let pkey = PrivateKeyDer::from_pem_file(key).map_err(|e| format!("{key}: {e}"))?;
-        let mut cfg = ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
-            .with_no_client_auth()
-            .with_single_cert(certs, pkey)
+        let builder = ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13]);
+        let builder = match n.param("ca") {
+            Some(ca) => builder.with_client_cert_verifier(
+                WebPkiClientVerifier::builder(Arc::new(load_roots(ca)?))
+                    .build()
+                    .map_err(|e| format!("{ca}: {e}"))?,
+            ),
+            None => builder.with_no_client_auth(),
+        };
+        let mut cfg = builder
+            .with_single_cert(load_certs(cert)?, load_key(key)?)
             .map_err(|e| format!("{cert}: {e}"))?;
         if n.scheme == "http" {
             cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
@@ -56,22 +72,20 @@ mod imp {
         Ok(Arc::new(cfg))
     }
 
+    /// caFile (default: public CAs) to trust the hop; certFile + keyFile as a client certificate.
     fn client(n: &Node) -> Result<Client, String> {
-        if n.param("cert").is_some() || n.param("key").is_some() {
-            return Err(format!("chain node {}: only caFile= is allowed", n.addr));
-        }
-        let mut roots = RootCertStore::empty();
-        match n.param("ca") {
-            Some(ca) => {
-                for c in load_certs(ca)? {
-                    roots.add(c).map_err(|e| format!("{ca}: {e}"))?;
-                }
-            }
-            None => roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned()),
-        }
-        let mut cfg = ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth();
+        let roots = match n.param("ca") {
+            Some(ca) => load_roots(ca)?,
+            None => RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned()),
+        };
+        let builder = ClientConfig::builder().with_root_certificates(roots);
+        let mut cfg = match (n.param("cert"), n.param("key")) {
+            (Some(cert), Some(key)) => builder
+                .with_client_auth_cert(load_certs(cert)?, load_key(key)?)
+                .map_err(|e| format!("{cert}: {e}"))?,
+            (None, None) => builder.with_no_client_auth(),
+            _ => return Err(format!("chain node {}: certFile= and keyFile= go together", n.addr)),
+        };
         if n.scheme == "http" {
             cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
         }

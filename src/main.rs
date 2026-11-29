@@ -4,17 +4,19 @@
 mod client;
 mod limits;
 mod node;
+mod rules;
 mod server;
 mod tls;
 
 pub use client::*;
 pub use limits::*;
 pub use node::*;
+pub use rules::*;
 pub use server::*;
 
 use socket2::{SockRef, TcpKeepalive};
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use std::{env, io};
@@ -30,8 +32,8 @@ Usage: ghost-proxy -L <listen-node> [-L ...] [-F <chain-node> ...]
        ghost-proxy -h | --help | -V | --version
 
 Proxy listeners (auto/http/socks5/https) require credentials: put user:pass@ in
-the node, or set GHOST_AUTH=user:pass (preferred: not visible in `ps`).
-Passwords must be at least 12 characters.
+the node, list users in authFile=, or set GHOST_AUTH=user:pass (preferred over
+user:pass@: not visible in `ps`). Passwords must be at least 12 characters.
 
 Listen nodes (-L):
   [auto://][user:pass@][host]:port              HTTP + SOCKS5 on one port (auto-detected)
@@ -41,16 +43,30 @@ Listen nodes (-L):
                                                 HTTP proxy over TLS 1.3 (also socks5+tls://)
   tcp://[host]:port/target-host:port            TCP port forwarding
 
+Listener parameters (?k=v&...):
+  authFile=FILE            more users, one \"user password\" per line
+  bypass=RULES             destinations clients may not reach; ~RULES: only these
+  allowLocal=true          let clients reach this host (loopback, link-local); off by default
+  admission=RULES          client addresses to drop; ~RULES: only these may connect
+  limiter.in=SIZE          bandwidth limit from clients, whole listener (also limiter.out,
+                           limiter.conn.in, limiter.conn.out per connection), e.g. 10MB
+  climiter=N               at most N connections at once on this listener
+  caFile=PEM               (TLS) require client certificates signed by these CAs
+  RULES: comma-separated IPs, CIDRs, `private`, names, *.sub.domains, .domain-and-subs,
+         or a file path starting with / or ./
+
 Chain nodes (-F), traversed in order:
   http://[user:pass@]host:port
   socks5://[user:pass@]host:port
   https://[user:pass@]host:port[?caFile=PEM]    TLS hop (also socks5+tls://); without
-                                                caFile the server must have a public CA cert
+                                                caFile the server must have a public CA cert;
+                                                certFile=&keyFile= add a client certificate
 
 Examples:
   GHOST_AUTH=alice:correct-horse-battery ghost-proxy -L :8080
   GHOST_AUTH=... ghost-proxy -L 'https://:8443?certFile=cert.pem&keyFile=key.pem'
   GHOST_AUTH=... ghost-proxy -L :8080 -F 'https://u:p@vps.example.com:8443?caFile=cert.pem'
+  ghost-proxy -L 'http://:8080?authFile=/etc/ghost/users&bypass=private&limiter.conn.out=5MB'
   ghost-proxy -L tcp://:2222/192.168.1.10:22 -F socks5://jump:1080";
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -128,6 +144,42 @@ pub fn tune(s: &TcpStream) {
 
 // ---------- main ----------
 
+const PROXY_PARAMS: &[&str] = &[
+    "bypass",
+    "admission",
+    "allowLocal",
+    "authFile",
+    "limiter.in",
+    "limiter.out",
+    "limiter.conn.in",
+    "limiter.conn.out",
+    "climiter",
+];
+const FORWARD_PARAMS: &[&str] = &[
+    "admission",
+    "limiter.in",
+    "limiter.out",
+    "limiter.conn.in",
+    "limiter.conn.out",
+    "climiter",
+];
+
+/// Reject parameters that would be silently ignored where they were given.
+fn check_params(n: &Node, allowed: &[&str], what: &str) {
+    for k in &n.keys {
+        if ["cert", "key", "ca"].contains(k) {
+            if !n.tls {
+                die(&format!(
+                    "certFile/keyFile/caFile need a TLS scheme (https:// or socks5+tls://), not {}://",
+                    n.name()
+                ));
+            }
+        } else if !allowed.contains(k) {
+            die(&format!("{k}= is not valid on {what}"));
+        }
+    }
+}
+
 fn die(msg: &str) -> ! {
     eprintln!("error: {msg}\n\n{USAGE}");
     std::process::exit(2)
@@ -156,49 +208,49 @@ async fn main() {
         None => die("GHOST_AUTH must be user:pass"),
     });
     for n in &mut listen {
-        match (n.scheme.as_str(), n.tls) {
+        let allowed = match (n.scheme.as_str(), n.tls) {
             ("auto", true) => die("auto mode cannot use TLS: use https:// or socks5+tls://"),
             ("auto" | "http" | "socks5", _) => {
-                if n.auth.is_none() {
-                    n.auth = env_auth.clone();
+                if n.users.is_empty() {
+                    n.users.extend(env_auth.clone());
+                    n.refresh_tokens();
                 }
-                match &n.auth {
-                    None => die(&format!(
-                        "{}://{} has no credentials: add user:pass@ or set GHOST_AUTH",
+                if n.users.is_empty() {
+                    die(&format!(
+                        "{}://{} has no credentials: add user:pass@, authFile= or set GHOST_AUTH",
                         n.name(),
                         n.addr
-                    )),
-                    Some((u, _)) if u.is_empty() || u.len() > 255 => die("username must be 1-255 bytes"),
-                    Some((_, p)) if p.len() < MIN_PASSWORD || p.len() > 255 => {
-                        die(&format!("password must be {MIN_PASSWORD}-255 bytes"))
-                    }
-                    Some(_) => {}
+                    ));
                 }
+                for (i, (u, p)) in n.users.iter().enumerate() {
+                    if u.is_empty() || u.len() > 255 {
+                        die("username must be 1-255 bytes");
+                    }
+                    if p.len() < MIN_PASSWORD || p.len() > 255 {
+                        die(&format!("password must be {MIN_PASSWORD}-255 bytes (user {u:?})"));
+                    }
+                    if n.users[..i].iter().any(|(other, _)| other == u) {
+                        die(&format!("user {u:?} is listed twice"));
+                    }
+                }
+                PROXY_PARAMS
             }
-            ("tcp", false) if n.target.as_deref().and_then(split_host_port).is_some() => {}
+            ("tcp", false) if n.target.as_deref().and_then(split_host_port).is_some() => FORWARD_PARAMS,
             ("tcp", false) => die("tcp:// listener needs a /host:port target"),
             _ => die(&format!("unsupported listener scheme {}", n.name())),
-        }
+        };
+        check_params(n, allowed, &format!("{}:// listeners", n.name()));
         if n.tls {
             tls::setup_server(n).unwrap_or_else(|e| die(&e));
-        } else if !n.params.is_empty() {
-            die(&format!(
-                "certFile/keyFile need a TLS scheme (https:// or socks5+tls://), not {}://",
-                n.name()
-            ));
         }
     }
     for n in &mut chain {
         if !["http", "socks5"].contains(&n.scheme.as_str()) {
             die(&format!("unsupported chain scheme {}", n.name()));
         }
+        check_params(n, &[], "chain nodes");
         if n.tls {
             tls::setup_client(n).unwrap_or_else(|e| die(&e));
-        } else if !n.params.is_empty() {
-            die(&format!(
-                "caFile needs a TLS scheme (https:// or socks5+tls://), not {}://",
-                n.name()
-            ));
         }
     }
 

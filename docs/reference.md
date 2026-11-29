@@ -29,13 +29,13 @@ ghost-proxy -V | --version
 
 | Environment variable | Meaning |
 |---|---|
-| `GHOST_AUTH=user:password` | Credentials for every `auto`, `http` and `socks5` listener that has no `user:pass@` of its own. Split at the first `:`. Preferred over inline credentials because the environment is not visible in `ps`. |
+| `GHOST_AUTH=user:password` | Credentials for every `auto`, `http` and `socks5` listener that has neither `user:pass@` nor `authFile=`. Split at the first `:`. Preferred over inline credentials because the environment is not visible in `ps`. |
 
 There are no config files.
 
 **Credentials are mandatory** on `auto`, `http` and `socks5` listeners. The process exits with code
-`2` if a proxy listener has none, if the username is empty, or if the password is shorter than 12
-bytes.
+`2` if a proxy listener has none, if a username is empty or listed twice, or if a password is
+shorter than 12 bytes.
 
 ## Node URL syntax
 
@@ -50,7 +50,7 @@ bytes.
 | `host` | Hostname, IPv4 address, or IPv6 address in brackets (`[::1]`). Empty means `0.0.0.0` (all IPv4 interfaces). |
 | `port` | Required, 0–65535. |
 | `/target-host:port` | Required for `tcp://` listeners, ignored elsewhere. |
-| `?param=value` | TLS files, TLS schemes only. Listeners: `certFile` (PEM chain, leaf first) and `keyFile` (PEM private key), both required. Chain nodes: `caFile` (PEM certificates to trust instead of the public CAs). `cert`, `key`, `ca` are accepted as aliases. Unknown parameters are an error. Values are not URL-decoded and cannot contain `&` or `@`. |
+| `?param=value` | See [Parameters](#parameters). Unknown parameters, parameters given twice, and parameters that would have no effect where they are given are an error. Values are not URL-decoded and cannot contain `&` or `@`. |
 
 Examples:
 
@@ -62,6 +62,59 @@ Examples:
 | `tcp://:2222/10.0.0.5:22` | Forward port 2222 to `10.0.0.5:22` |
 | `https://:8443?certFile=/tls/cert.pem&keyFile=/tls/key.pem` | HTTP proxy over TLS 1.3 |
 | `https://alice:pw@vps.example.com:8443?caFile=/tls/cert.pem` | (`-F`) TLS hop to a server with a self-signed certificate |
+| `http://:8080?authFile=/etc/ghost/users&bypass=private` | HTTP proxy for several users that cannot reach private networks |
+
+## Parameters
+
+| Parameter | Valid on | Meaning |
+|---|---|---|
+| `certFile=PEM`, `keyFile=PEM` | TLS listeners (required), TLS chain nodes (optional, together) | Listener: its certificate chain (leaf first) and private key. Chain node: a client certificate to present to the hop. |
+| `caFile=PEM` | TLS listeners and chain nodes | Listener: require every client to present a certificate signed by one of these CAs (mutual TLS); others fail the handshake. Chain node: trust these CAs for the hop's certificate instead of the bundled public CAs. |
+| `authFile=FILE` | proxy listeners | More users, one `user password` pair per line, separated by whitespace (gost's format). Lines starting with `#` are comments. Added to any inline `user:pass@`. The same rules apply as to every password. |
+| `bypass=RULES` | proxy listeners | Destinations clients may not reach; with a leading `~`, the only destinations they may reach. See [Rules](#rules) and [Destination policy](#destination-policy). |
+| `allowLocal=true` | proxy listeners | Let clients reach the proxy host itself. Off by default: see [Destination policy](#destination-policy). |
+| `admission=RULES` | proxy and `tcp` listeners | Client addresses whose connections are closed at once, before any byte is read; with `~`, the only addresses allowed. Only address and network rules can match. |
+| `limiter.in=SIZE`, `limiter.out=SIZE` | proxy and `tcp` listeners | Bandwidth of the whole listener, shared by all its connections: `in` is what clients send, `out` what they receive. |
+| `limiter.conn.in=SIZE`, `limiter.conn.out=SIZE` | proxy and `tcp` listeners | The same per connection. Combines with the listener limit; the stricter one applies. |
+| `climiter=N` | proxy and `tcp` listeners | At most `N` connections at once on this listener. Further clients are closed at once. |
+
+`cert`, `key`, `ca` are accepted as aliases. `SIZE` is bytes per second: a number with an
+optional unit `B`, `KB`, `MB`, `GB` (also `K`, `KiB`…), all powers of 1024. `allowLocal` takes
+`true`/`false` or `1`/`0`.
+
+## Rules
+
+`bypass=` and `admission=` take a comma-separated list. A leading `~` turns the list into a
+whitelist. A value starting with `/`, `./` or `../` is a file with one rule (or comma-separated
+rules) per line, and lines starting with `#` are comments.
+
+| Rule | Matches |
+|---|---|
+| `203.0.113.7`, `2001:db8::1`, `[2001:db8::1]` | That address. IPv4-mapped IPv6 (`::ffff:203.0.113.7`) is the same address. |
+| `10.0.0.0/8`, `2001:db8::/32` | That network |
+| `private` | `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10`, `fc00::/7` |
+| `example.com` | Exactly that name (case-insensitive, trailing dot ignored) |
+| `*.example.com` | Its subdomains, not the name itself |
+| `.example.com` | The name and its subdomains |
+
+## Destination policy
+
+On proxy listeners, every destination is checked before it is dialled:
+
+1. **The proxy host itself is off limits**, unless the listener has `allowLocal=true`:
+   loopback (`127.0.0.0/8`, `::1`), "this host" (`0.0.0.0/8`, `::`), link-local
+   (`169.254.0.0/16`, `fe80::/10`) and the cloud metadata addresses `169.254.169.254`,
+   `fd00:ec2::254` and `100.100.100.200`.
+2. **`bypass=` rules** then refuse matching destinations (or, with `~`, everything else).
+
+Without a chain, the name is resolved first and every resolved address is checked. Only allowed
+addresses are dialled, so a name that resolves to a denied address (DNS rebinding) is refused too.
+Through a chain, the last hop resolves names, so only the name or IP literal the client asked for
+is checked. Rule 1 does not apply there: the chain's last hop is the host that would be reached,
+and enforces its own policy.
+
+A refused destination gets `403 Forbidden` (HTTP) or reply `0x02` (SOCKS5). It is not counted as a
+failed login. `tcp://` listeners have no destination policy: the administrator chose the target.
 
 ## Listener schemes
 
@@ -99,6 +152,7 @@ destination.
 | `GET http://host[:port]/path` (any method) | Forwarded to `host:port` (default port 80) as `GET /path`. Removes `Proxy-Authorization`, `Proxy-Connection`, `Connection` and `Keep-Alive`, and adds `Connection: close`. |
 | Anything else (e.g. `https://` absolute URI, origin-form request) | `400 Bad Request` |
 | A head line containing a control character other than tab (bare CR, NUL…) or starting with whitespace (obs-fold) | `400 Bad Request`. Blocks request smuggling |
+| Destination refused by the [destination policy](#destination-policy) | `403 Forbidden` |
 | Destination or chain unreachable | `502 Bad Gateway` |
 
 Each plain-HTTP client connection carries one request. `CONNECT` tunnels have no such limit.
@@ -110,6 +164,7 @@ Each plain-HTTP client connection carries one request. `CONNECT` tunnels have no
 | Client does not offer method `0x02` (username/password) | method `0xFF` (no acceptable method), connection closed |
 | Wrong username or password | auth status `0x01`, connection closed |
 | `CONNECT` succeeds | reply `0x00` |
+| Destination refused by the [destination policy](#destination-policy) | reply `0x02` (not allowed by ruleset) |
 | Destination or chain unreachable | reply `0x05` (connection refused) |
 | `BIND` or `UDP ASSOCIATE` | reply `0x07` (command not supported) |
 
@@ -124,12 +179,13 @@ Address types IPv4, IPv6 and domain name are all accepted. The bound address in 
 | Connect timeout for each TCP connection | 10 s |
 | Maximum HTTP request or response head | 16 KiB |
 | Idle timeout after the tunnel is established | none; TCP keepalive (60 s idle, then 3 probes 10 s apart) closes connections whose peer has vanished. On Linux, `TCP_USER_TIMEOUT` of 90 s also closes connections whose peer stops acknowledging data |
-| Connection limit | 4096 concurrent, shared by all listeners; extra clients wait in the kernel accept queue |
+| Connection limit | 4096 concurrent, shared by all listeners; extra clients wait in the kernel accept queue. `climiter=` adds a limit per listener |
 | Handshakes per client | 128 in progress per IP (IPv6: per /64); further connections are closed at once. Finished tunnels do not count |
 | Tunnel copy buffer | 64 KiB per direction per connection |
 | Brute-force lockout | 5 wrong credential attempts from one IP (IPv6: one /64) bans it for 60 s after the last attempt; banned connections are closed without a reply. A request with no credentials does not count |
 
-These values are constants in `src/main.rs`. Change them there and rebuild.
+These values are constants in `src/main.rs`. Change them there and rebuild. Bandwidth and
+per-listener connection limits are [parameters](#parameters).
 
 ## Logging
 
@@ -138,8 +194,8 @@ Everything is written to **stderr**. There are no log levels.
 | Line | Meaning |
 |---|---|
 | `listening <scheme>://<addr>` | A listener started. `<addr>` is the bound address, so port `0` shows the port the OS assigned. |
-| `<client> -> <scheme>://<listen-addr> -> <target>` | A connection was set up and data is flowing. `auto` listeners log `auto://`. |
-| `<client>: <error>` | The handshake failed, e.g. `http: proxy authentication failed`, `dial 10.0.0.9:80: timed out`. |
+| `<client> [<user>] -> <scheme>://<listen-addr> -> <target>` | A connection was set up and data is flowing. `<user>` is the user who logged in (absent on `tcp://`). `auto` listeners log `auto://`. |
+| `<client>: <error>` | The handshake failed, e.g. `http: proxy authentication failed`, `dial 10.0.0.9:80: timed out`, `127.0.0.1:22: destination not allowed`. |
 | `<client>: handshake timed out` | The client or the chain took longer than 30 s. |
 | `error: <message>` followed by usage | Invalid command line or bind failure; the process exits. |
 
@@ -198,10 +254,10 @@ Accepted by go-gost but **not** by Ghost-Proxy:
 
 | Area | Missing |
 |---|---|
-| Transports | mTLS (client certificates), WebSocket (ws/wss/mws), HTTP/2, gRPC, QUIC, KCP, SSH, obfs, PHT, ICMP |
+| Transports | WebSocket (ws/wss/mws), HTTP/2, gRPC, QUIC, KCP, SSH, obfs, PHT, ICMP |
 | Proxy protocols | relay, Shadowsocks, SNI, SOCKS4/4a, HTTP/3, DNS proxy |
 | Forwarding | UDP forwarding, reverse forwarding (`rtcp`/`rudp`), SOCKS5 UDP ASSOCIATE and BIND |
 | Networking | TUN/TAP, transparent proxy (redirect/tproxy), multiplexing |
 | Operations | YAML/JSON config files, web API, metrics, hot reload, log levels |
-| Routing | Load balancing across nodes, bypass lists, hosts mapping, rate limiting, admission control |
-| Auth | Auth files, plugins; only one `user:pass` per listener |
+| Routing | Load balancing across nodes, bypass rules on chain nodes, hosts mapping, request-rate limits, per-IP limits |
+| Auth | Plugins, reloading users without a restart |

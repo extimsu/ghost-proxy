@@ -2,7 +2,12 @@
 
 use crate::*;
 
-pub type Session = (Stream, Stream, String);
+pub struct Session {
+    pub client: Stream,
+    pub upstream: Stream,
+    pub target: String,
+    pub user: Option<String>,
+}
 
 pub async fn serve(listener: TcpListener, node: Arc<Node>, chain: Arc<Vec<Node>>) {
     loop {
@@ -16,23 +21,31 @@ pub async fn serve(listener: TcpListener, node: Arc<Node>, chain: Arc<Vec<Node>>
                 continue;
             }
         };
-        // Drop silently: no handshake, no work for a locked-out or flooding client.
-        if banned(peer.ip()) {
+        // Drop silently: no handshake, no work for a refused, locked-out or flooding client.
+        if node.admission.as_ref().is_some_and(|a| !a.admits(peer.ip())) || banned(peer.ip()) {
             continue;
         }
+        let listener_permit = match &node.limits.conns {
+            Some(sem) => match sem.clone().try_acquire_owned() {
+                Ok(p) => Some(p),
+                Err(_) => continue, // climiter reached
+            },
+            None => None,
+        };
         let Some(slot) = HandshakeSlot::take(peer.ip()) else {
             continue;
         };
         let (node, chain) = (node.clone(), chain.clone());
         tokio::spawn(async move {
-            let _permit = permit;
+            let _permits = (permit, listener_permit);
             tune(&client);
             let res = timeout(HANDSHAKE_TIMEOUT, handshake(client, &node, &chain)).await;
             drop(slot);
             match res {
-                Ok(Ok((mut c, mut u, target))) => {
-                    eprintln!("{peer} -> {}://{} -> {target}", node.name(), node.addr);
-                    let _ = copy_bidirectional_with_sizes(&mut c, &mut u, COPY_BUF, COPY_BUF).await;
+                Ok(Ok(s)) => {
+                    let user = s.user.as_deref().map(|u| format!(" {u}")).unwrap_or_default();
+                    eprintln!("{peer}{user} -> {}://{} -> {}", node.name(), node.addr, s.target);
+                    let _ = relay(s.client, s.upstream, &node.limits).await;
                 }
                 Ok(Err(e)) => {
                     if e.kind() == io::ErrorKind::PermissionDenied {
@@ -65,8 +78,13 @@ pub async fn handshake(c: TcpStream, node: &Node, chain: &[Node]) -> io::Result<
     match scheme {
         "tcp" => {
             let target = node.target.clone().unwrap_or_default();
-            let u = dial(chain, &target).await?;
-            Ok((Box::new(c), u, target))
+            let upstream = dial(chain, &target, &node.policy).await?;
+            Ok(Session {
+                client: Box::new(c),
+                upstream,
+                target,
+                user: None,
+            })
         }
         "http" => http_serve(Box::new(c), node, chain).await,
         _ => socks5_serve(Box::new(c), node, chain).await,
@@ -110,12 +128,14 @@ pub async fn http_serve(c: Stream, node: &Node, chain: &[Node]) -> io::Result<Se
         })
     };
 
-    if let Some(tok) = node.auth_token() {
+    let mut user = None;
+    if !node.users.is_empty() {
         let given = header("proxy-authorization")
             .and_then(|v| v.split_once(' '))
             .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("basic"))
             .map(|(_, t)| t.trim());
-        if !given.is_some_and(|v| ct_eq(v.as_bytes(), tok.as_bytes())) {
+        user = given.and_then(|t| node.user_by_token(t)).map(str::to_string);
+        if user.is_none() {
             let resp = "HTTP/1.1 407 Proxy Authentication Required\r\n\
                         Proxy-Authenticate: Basic realm=\"ghost-proxy\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
             send(r.get_mut(), resp.as_bytes()).await?;
@@ -157,14 +177,14 @@ pub async fn http_serve(c: Stream, node: &Node, chain: &[Node]) -> io::Result<Se
         return Err(err(format!("http: unsupported request {method} {uri}")));
     };
 
-    let mut u = match dial(chain, &target).await {
+    let mut u = match dial(chain, &target, &node.policy).await {
         Ok(u) => u,
         Err(e) => {
-            send(
-                r.get_mut(),
-                b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-            )
-            .await?;
+            let resp: &[u8] = match is_denied(&e) {
+                true => b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                false => b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            };
+            send(r.get_mut(), resp).await?;
             return Err(e);
         }
     };
@@ -173,7 +193,12 @@ pub async fn http_serve(c: Stream, node: &Node, chain: &[Node]) -> io::Result<Se
         None => send(r.get_mut(), b"HTTP/1.1 200 Connection established\r\n\r\n").await?,
     }
     send(&mut u, r.buffer()).await?; // bytes the client sent past the head
-    Ok((r.into_inner(), u, target))
+    Ok(Session {
+        client: r.into_inner(),
+        upstream: u,
+        target,
+        user,
+    })
 }
 
 pub async fn socks5_serve(mut c: Stream, node: &Node, chain: &[Node]) -> io::Result<Session> {
@@ -184,22 +209,23 @@ pub async fn socks5_serve(mut c: Stream, node: &Node, chain: &[Node]) -> io::Res
     }
     let mut methods = vec![0u8; h[1] as usize];
     c.read_exact(&mut methods).await?;
-    let want = if node.auth.is_some() { 2 } else { 0 };
+    let want = if node.users.is_empty() { 0 } else { 2 };
     if !methods.contains(&want) {
         send(&mut c, &[5, 0xff]).await?;
         return Err(err("socks5: no acceptable auth method"));
     }
     send(&mut c, &[5, want]).await?;
 
-    if let Some((user, pass)) = &node.auth {
+    let mut user = None;
+    if want == 2 {
         let ver = c.read_u8().await?;
         let mut u = vec![0u8; c.read_u8().await? as usize];
         c.read_exact(&mut u).await?;
         let mut p = vec![0u8; c.read_u8().await? as usize];
         c.read_exact(&mut p).await?;
-        let ok = ver == 1 && ct_eq(&u, user.as_bytes()) & ct_eq(&p, pass.as_bytes());
-        send(&mut c, &[1, !ok as u8]).await?;
-        if !ok {
+        user = node.user_by_password(&u, &p).filter(|_| ver == 1).map(str::to_string);
+        send(&mut c, &[1, user.is_none() as u8]).await?;
+        if user.is_none() {
             return Err(auth_failed("socks5: authentication failed"));
         }
     }
@@ -213,13 +239,19 @@ pub async fn socks5_serve(mut c: Stream, node: &Node, chain: &[Node]) -> io::Res
         send(&mut c, &reply(7)).await?;
         return Err(err(format!("socks5: unsupported command {}", req[1])));
     }
-    let u = match dial(chain, &target).await {
+    let upstream = match dial(chain, &target, &node.policy).await {
         Ok(u) => u,
         Err(e) => {
-            send(&mut c, &reply(5)).await?;
+            // 2: connection not allowed by ruleset, 5: connection refused
+            send(&mut c, &reply(if is_denied(&e) { 2 } else { 5 })).await?;
             return Err(e);
         }
     };
     send(&mut c, &reply(0)).await?;
-    Ok((c, u, target))
+    Ok(Session {
+        client: c,
+        upstream,
+        target,
+        user,
+    })
 }
