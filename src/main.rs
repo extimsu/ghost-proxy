@@ -298,6 +298,7 @@ async fn main() {
             ("tcp", false) if targets_ok(n) => FORWARD_PARAMS.to_vec(),
             ("udp", false) if targets_ok(n) => UDP_PARAMS.to_vec(),
             ("rtcp", false) if targets_ok(n) && n.targets.len() == 1 => vec![],
+            ("rtcp", false) if n.targets.len() > 1 => die("rtcp:// takes a single /host:port target"),
             ("tcp" | "udp" | "rtcp", false) => die(&format!("{}:// listener needs a /host:port target", n.name())),
             _ => die(&format!("unsupported listener scheme {}", n.name())),
         };

@@ -3,7 +3,7 @@
 use crate::*;
 
 /// One client of a udp:// listener: its own socket to the target, so replies find their way back.
-struct UdpClient {
+pub(crate) struct UdpClient {
     up: UdpSocket,
     last: Mutex<Instant>, // last datagram from the client
 }
@@ -62,7 +62,7 @@ pub async fn udp_serve(sock: UdpSocket, node: Arc<Node>) {
     }
 }
 
-async fn udp_connect(node: &Node) -> Result<UdpClient, (String, io::Error)> {
+pub(crate) async fn udp_connect(node: &Node) -> Result<UdpClient, (String, io::Error)> {
     let sel = node.target_sel.as_ref().expect("set by parse");
     let i = sel.pick();
     let target = &node.targets[i];
@@ -79,10 +79,13 @@ async fn udp_connect(node: &Node) -> Result<UdpClient, (String, io::Error)> {
     }
     .await;
     match res {
-        Ok(up) => Ok(UdpClient {
-            up,
-            last: Mutex::new(Instant::now()),
-        }),
+        Ok(up) => {
+            sel.succeeded(i);
+            Ok(UdpClient {
+                up,
+                last: Mutex::new(Instant::now()),
+            })
+        }
         Err(e) => {
             sel.failed(i);
             Err((target.clone(), e))

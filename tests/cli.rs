@@ -273,7 +273,7 @@ fn parameters_are_checked_where_they_are_used() {
         ),
         (
             &["-L", "rtcp://:1/a:1,b:1", "-F", "socks5://h:1"],
-            "rtcp:// listener needs a /host:port target",
+            "rtcp:// takes a single /host:port target",
         ),
         (&["-L", "http://:1?udp=true"], "udp= is not valid on http:// listeners"),
         (

@@ -1920,6 +1920,29 @@ async fn chain_bypass_sends_matching_targets_around_the_hop() {
 }
 
 #[tokio::test]
+async fn health_check_connections_are_not_handshake_errors() {
+    let (addr, n, _chain) = spawn_full("http://u:password-123@:0", &[]).await;
+    for _ in 0..3 {
+        drop(TcpStream::connect(&addr).await.unwrap()); // a TCP probe: connect, close
+    }
+    let mut s = TcpStream::connect(&addr).await.unwrap();
+    s.write_all(b"x").await.unwrap(); // a real, broken request
+    drop(s);
+    for _ in 0..100 {
+        if n.stats.errors.load(Relaxed) > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        n.stats.errors.load(Relaxed),
+        1,
+        "only the request that sent bytes failed"
+    );
+}
+
+#[tokio::test]
 async fn listener_counters_track_tunnels_bytes_and_failures() {
     let _l = LOOPBACK.read().await;
     let echo = echo_server().await;
@@ -2154,6 +2177,16 @@ fn parse_port_ranges_and_target_lists() {
 }
 
 #[tokio::test]
+async fn udp_target_success_resets_its_failures() {
+    let n = node("udp://:0/127.0.0.1:9,127.0.0.1:9?maxFails=2&strategy=fifo");
+    let sel = n.target_sel.as_ref().unwrap();
+    sel.failed(0);
+    assert!(crate::forward::udp_connect(&n).await.is_ok());
+    sel.failed(0);
+    assert!(sel.available(0), "one failure since the last success");
+}
+
+#[tokio::test]
 async fn tcp_forward_fails_over_between_targets() {
     let _l = LOOPBACK.read().await;
     let (dead, echo) = (closed_port().await, echo_server().await);
@@ -2290,13 +2323,17 @@ async fn socks5_udp_associate_relays_datagrams_while_the_client_is_connected() {
         UdpSocket::bind("127.0.0.1:0").await.unwrap(),
         UdpSocket::bind("127.0.0.1:0").await.unwrap(),
     );
+    let mut up = None; // destinations see the relay's outgoing socket and answer it
     for p in [&p1, &p2] {
         c.send_to(&udp_packet(&p.local_addr().unwrap().to_string(), b"hi"), relay)
             .await
             .unwrap();
-        within(p.recv_from(&mut b)).await.unwrap();
+        up = Some(within(p.recv_from(&mut b)).await.unwrap().1);
     }
-    p1.send_to(b"from p1", relay).await.unwrap();
+    let up = up.unwrap();
+    assert_ne!(up, relay, "a separate socket faces the destinations");
+    stranger.send_to(b"spoofed reply", up).await.unwrap(); // never sent to: dropped
+    p1.send_to(b"from p1", up).await.unwrap();
     let (k, _) = within(c.recv_from(&mut b)).await.unwrap();
     assert_eq!(
         &b[..k],
@@ -3114,6 +3151,25 @@ async fn mws_connections_share_one_tcp_connection() {
     lock(&FAILS).remove(&ban_key("127.0.0.1".parse().unwrap()));
     let mut s = within(dial(&chain, &echo, &Policy::default())).await.unwrap();
     echo_roundtrip(&mut s, b"still there").await;
+}
+
+#[tokio::test]
+async fn locked_out_client_gets_no_new_streams_on_an_open_mws_session() {
+    let _l = LOOPBACK.write().await;
+    let echo = echo_server().await;
+    let (server, sn, _) = spawn_full("socks5+mws://u:password-123@:0", &[]).await;
+    let chain = [Hop::new(node(&format!("socks5+mws://u:password-123@{server}")))];
+    let mut s = within(dial(&chain, &echo, &Policy::default())).await.unwrap();
+    echo_roundtrip(&mut s, b"session up").await;
+    let ip = "127.0.0.1".parse().unwrap();
+    for _ in 0..MAX_AUTH_FAILS {
+        record_fail(ip); // as if wrong passwords came in on other streams
+    }
+    let refused = within(dial(&chain, &echo, &Policy::default())).await;
+    lock(&FAILS).remove(&ban_key(ip));
+    assert!(refused.is_err(), "a new stream from a locked-out client is dropped");
+    assert_eq!(sn.stats.dropped.load(Relaxed), 1);
+    echo_roundtrip(&mut s, b"open tunnels stay").await;
 }
 
 #[tokio::test]

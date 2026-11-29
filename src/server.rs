@@ -57,6 +57,14 @@ pub async fn serve(listener: TcpListener, node: Arc<Node>, chain: Arc<Vec<Hop>>)
                 return;
             };
             let deadline = tokio::time::Instant::now() + HANDSHAKE_TIMEOUT;
+            // Health checks (kubelet, load balancers) connect and close without a byte. Every
+            // proxy protocol has the client speak first, so that is no error; tcp:// may carry a
+            // protocol where the server speaks first, and is left alone.
+            if node.scheme != "tcp" {
+                if let Ok(Ok(0)) = tokio::time::timeout_at(deadline, client.peek(&mut [0])).await {
+                    return;
+                }
+            }
             let conn = match tokio::time::timeout_at(deadline, transport_accept(client, &node)).await {
                 Ok(Ok(c)) => c,
                 Ok(Err(e)) => return failed(&node, peer, e),
@@ -69,6 +77,11 @@ pub async fn serve(listener: TcpListener, node: Arc<Node>, chain: Arc<Vec<Hop>>)
             drop(slot);
             let mux = crate::mux::Session::new(conn, false);
             while let Some(stream) = mux.accept().await {
+                // the lockout applies per stream too: one session must not keep guessing
+                if banned(peer.ip()) {
+                    Stats::add(&node.stats.dropped, 1);
+                    continue;
+                }
                 let (Ok(permit), Some(slot)) = (CONNS.try_acquire(), HandshakeSlot::take(peer.ip())) else {
                     Stats::add(&node.stats.dropped, 1);
                     continue; // dropping the stream closes it
@@ -533,7 +546,8 @@ impl Drop for BindWaiter {
 // ---------- SOCKS5 UDP ASSOCIATE ----------
 
 pub struct UdpRelay {
-    pub sock: UdpSocket,
+    pub sock: UdpSocket, // the client's side, on the address the client reached us on
+    up: UdpSocket,       // destinations' side: a loopback client must still reach the internet
     client_ip: IpAddr,
     client: Option<SocketAddr>, // fixed by the request, or by the first datagram
 }
@@ -542,9 +556,15 @@ impl UdpRelay {
     /// `hint` is the address the client said it will send from (often 0.0.0.0:0).
     pub async fn open((local, peer): (IpAddr, IpAddr), hint: &str) -> io::Result<UdpRelay> {
         let sock = UdpSocket::bind((local, 0)).await?;
+        let any: IpAddr = match local {
+            IpAddr::V4(_) => Ipv4Addr::UNSPECIFIED.into(),
+            IpAddr::V6(_) => Ipv6Addr::UNSPECIFIED.into(),
+        };
+        let up = UdpSocket::bind((any, 0)).await?;
         let port = split_host_port(hint).map_or(0, |(_, p)| p);
         Ok(UdpRelay {
             sock,
+            up,
             client_ip: peer,
             client: (port != 0).then_some(SocketAddr::new(peer, port)),
         })
@@ -557,24 +577,28 @@ impl UdpRelay {
 pub async fn udp_relay(mut ctrl: Stream, mut r: UdpRelay, node: &Node) {
     let mut peers: std::collections::HashSet<SocketAddr> = Default::default();
     let mut names: HashMap<String, SocketAddr> = HashMap::new();
-    let mut buf = vec![0u8; 65536];
+    let (mut buf, mut reply) = (vec![0u8; 65536], vec![0u8; 65536]);
     let mut b = [0u8; 64];
     loop {
-        let (n, from) = tokio::select! {
+        let (n, from, from_client) = tokio::select! {
             res = ctrl.read(&mut b) => match res {
                 Ok(0) | Err(_) => return,
                 Ok(_) => continue, // nothing is expected on the control connection
             },
             res = r.sock.recv_from(&mut buf) => match res {
-                Ok(x) => x,
+                Ok((n, from)) => (n, from, true),
+                Err(_) => continue,
+            },
+            res = r.up.recv_from(&mut reply) => match res {
+                Ok((n, from)) => (n, from, false),
                 Err(_) => continue, // e.g. ICMP port unreachable for an earlier datagram
             },
         };
-        let from_client = match r.client {
+        let is_client = match r.client {
             Some(c) => from == c,
             None => from.ip() == r.client_ip,
         };
-        if from_client {
+        if from_client && is_client {
             r.client = Some(from);
             // RSV RSV FRAG ATYP DST.ADDR DST.PORT DATA; fragments are not supported
             if n < 4 || buf[2] != 0 {
@@ -606,18 +630,18 @@ pub async fn udp_relay(mut ctrl: Stream, mut r: UdpRelay, node: &Node) {
                     }
                 },
             };
-            if r.sock.send_to(data, to).await.is_ok() {
+            if r.up.send_to(data, to).await.is_ok() {
                 Stats::add(&node.stats.bytes_in, data.len() as u64);
                 if peers.len() >= 4096 {
                     peers.clear();
                 }
                 peers.insert(to);
             }
-        } else if peers.contains(&from) {
+        } else if !from_client && peers.contains(&from) {
             if let Some(c) = r.client {
                 let mut out = vec![0, 0, 0];
                 let _ = encode_addr(&mut out, &from.to_string());
-                out.extend(&buf[..n]);
+                out.extend(&reply[..n]);
                 if r.sock.send_to(&out, c).await.is_ok() {
                     Stats::add(&node.stats.bytes_out, n as u64);
                 }
