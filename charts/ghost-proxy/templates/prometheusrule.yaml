@@ -1,0 +1,42 @@
+{{- if and .Values.metrics.enabled .Values.metrics.prometheusRule.enabled }}
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: {{ include "ghost-proxy.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "ghost-proxy.labels" . | nindent 4 }}
+    {{- with .Values.metrics.prometheusRule.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  groups:
+    - name: ghost-proxy
+      rules:
+        - alert: GhostProxyChainNodeFailing
+          # failing, and nothing got through it: a dead upstream. (ghost_chain_node_up alone
+          # returns to 1 after every failTimeout, so it cannot drive a "for:".)
+          expr: increase(ghost_chain_node_failures_total{namespace="{{ .Release.Namespace }}"}[10m]) > 0 and increase(ghost_chain_node_connections_total{namespace="{{ .Release.Namespace }}"}[10m]) == 0
+          for: {{ .Values.metrics.prometheusRule.nodeDownFor }}
+          labels:
+            severity: warning
+          annotations:
+            summary: "Chain node {{ "{{" }} $labels.node {{ "}}" }} (hop {{ "{{" }} $labels.hop {{ "}}" }}) fails every connection"
+            description: "ghost-proxy pod {{ "{{" }} $labels.pod {{ "}}" }} has failed to use this upstream proxy, with no success, for {{ .Values.metrics.prometheusRule.nodeDownFor }}."
+        - alert: GhostProxyHopDown
+          # every node of a hop resting at once: tunnels through that hop fail
+          expr: max by (pod, hop) (ghost_chain_node_up{namespace="{{ .Release.Namespace }}"}) == 0
+          for: 1m
+          labels:
+            severity: critical
+          annotations:
+            summary: "No node of hop {{ "{{" }} $labels.hop {{ "}}" }} is usable on pod {{ "{{" }} $labels.pod {{ "}}" }}"
+        - alert: GhostProxyAuthFailures
+          expr: sum by (pod, listener) (rate(ghost_listener_auth_failures_total{namespace="{{ .Release.Namespace }}"}[5m])) > {{ .Values.metrics.prometheusRule.authFailureRate }}
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Password guessing on {{ "{{" }} $labels.listener {{ "}}" }}"
+            description: "More than {{ .Values.metrics.prometheusRule.authFailureRate }} failed logins per second for 10 minutes."
+{{- end }}

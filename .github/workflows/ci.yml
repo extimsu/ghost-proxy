@@ -97,3 +97,30 @@ jobs:
           code=$(curl -s -o /dev/null -w '%{http_code}' -x http://127.0.0.1:8080 http://example.com)
           docker logs gp
           test "$code" = 407
+
+  helm:
+    timeout-minutes: 20
+    # helm and kind come with the ubuntu runner image.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Chart version matches Cargo.toml
+        run: |
+          v=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          grep -qx "version: $v" charts/ghost-proxy/Chart.yaml
+          grep -qx "appVersion: \"$v\"" charts/ghost-proxy/Chart.yaml
+      - run: helm lint --strict charts/ghost-proxy
+      - run: helm lint --strict charts/ghost-proxy -f charts/ghost-proxy/ci/full-values.yaml
+      - run: helm template t charts/ghost-proxy -f charts/ghost-proxy/ci/full-values.yaml > /dev/null
+      - name: Install on kind and run helm test
+        run: |
+          v=$(sed -n 's/^appVersion: "\(.*\)"/\1/p' charts/ghost-proxy/Chart.yaml)
+          docker build -t "ghcr.io/extimsu/ghost-proxy:$v" .
+          kind create cluster --wait 120s
+          kind load docker-image "ghcr.io/extimsu/ghost-proxy:$v"
+          helm install gp charts/ghost-proxy -n proxy --create-namespace --wait --timeout 120s
+          helm test gp -n proxy --logs
+      - if: failure()
+        run: kubectl -n proxy describe pods; kubectl -n proxy logs deploy/gp-ghost-proxy

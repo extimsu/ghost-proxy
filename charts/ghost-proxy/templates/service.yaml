@@ -1,0 +1,61 @@
+{{- if .Values.service.enabled }}
+{{- $listeners := include "ghost-proxy.serviceListeners" . | fromJsonArray }}
+{{- $external := or (eq .Values.service.type "NodePort") (eq .Values.service.type "LoadBalancer") }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "ghost-proxy.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "ghost-proxy.labels" . | nindent 4 }}
+    {{- with .Values.service.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+  {{- with .Values.service.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ .Values.service.type }}
+  {{- if and $external .Values.service.externalTrafficPolicy }}
+  externalTrafficPolicy: {{ .Values.service.externalTrafficPolicy }}
+  {{- end }}
+  {{- if and (eq .Values.service.type "LoadBalancer") .Values.service.loadBalancerIP }}
+  loadBalancerIP: {{ .Values.service.loadBalancerIP }}
+  {{- end }}
+  {{- with .Values.service.loadBalancerSourceRanges }}
+  loadBalancerSourceRanges:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  {{- with .Values.service.ipFamilyPolicy }}
+  ipFamilyPolicy: {{ . }}
+  {{- end }}
+  {{- with .Values.service.ipFamilies }}
+  ipFamilies:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  selector:
+    {{- include "ghost-proxy.selectorLabels" . | nindent 4 }}
+  ports:
+    {{- range $listeners }}
+    - name: {{ .name }}
+      port: {{ .servicePort | default .port }}
+      targetPort: {{ .name }}
+      protocol: {{ default "TCP" .protocol }}
+      {{- if and $external (hasKey $.Values.service.nodePorts .name) }}
+      nodePort: {{ index $.Values.service.nodePorts .name }}
+      {{- end }}
+    {{- end }}
+    {{- range .Values.extraPorts }}
+    - name: {{ .name }}
+      port: {{ .port }}
+      targetPort: {{ .name }}
+      protocol: {{ default "TCP" .protocol }}
+    {{- end }}
+    {{- if .Values.metrics.enabled }}
+    - name: metrics
+      port: {{ .Values.metrics.port }}
+      targetPort: metrics
+      protocol: TCP
+    {{- end }}
+{{- end }}

@@ -1,0 +1,55 @@
+{{- $port := include "ghost-proxy.testListener" . }}
+{{- if and .Values.tests.enabled $port }}
+apiVersion: v1
+kind: Pod
+metadata:
+  name: {{ include "ghost-proxy.fullname" . }}-test
+  namespace: {{ .Release.Namespace }}
+  # Not the selector labels: the Service, PDB and NetworkPolicy must not select this pod.
+  labels:
+    helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/component: test
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+  annotations:
+    helm.sh/hook: test
+    helm.sh/hook-delete-policy: before-hook-creation
+spec:
+  restartPolicy: Never
+  automountServiceAccountToken: false
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 100
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: curl
+      image: {{ .Values.tests.image }}
+      env:
+        - name: GHOST_AUTH
+          valueFrom:
+            secretKeyRef:
+              name: {{ include "ghost-proxy.authSecret" . }}
+              key: {{ include "ghost-proxy.authKey" . }}
+        - name: PROXY
+          value: {{ printf "%s.%s.svc:%v" (include "ghost-proxy.fullname" .) .Release.Namespace $port | quote }}
+        - name: URL
+          value: {{ .Values.tests.url | quote }}
+      command: ["/bin/sh", "-c"]
+      args:
+        - |
+          set -u
+          # https:// URLs go through CONNECT, whose status is http_connect; http:// ones in http_code
+          codes=$(curl -s -o /dev/null -w '%{http_code} %{http_connect}' --max-time 20 -x "http://$PROXY" "$URL")
+          echo "without credentials: $codes (want 407)"
+          case "$codes" in *407*) ;; *) exit 1 ;; esac
+          codes=$(curl -sk -o /dev/null -w '%{http_code} %{http_connect}' --max-time 20 -x "http://$GHOST_AUTH@$PROXY" "$URL")
+          echo "with credentials: $codes"
+          # any answer but 407 proves the login and the tunnel (a bypass= rule answers 403)
+          case "$codes" in "000 000" | *407*) exit 1 ;; esac
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop: [ALL]
+{{- end }}

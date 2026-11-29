@@ -1,0 +1,46 @@
+ghost-proxy {{ .Chart.AppVersion }} is running as {{ include "ghost-proxy.fullname" . }} in namespace {{ .Release.Namespace }}.
+
+Listeners:
+{{- range .Values.listeners }}
+  {{ .name }}: {{ .url }}
+{{- end }}
+{{- if .Values.chain }}
+Chain: {{ len .Values.chain }} hop(s)
+{{- end }}
+
+1. Get the credentials (user:password):
+
+   kubectl -n {{ .Release.Namespace }} get secret {{ include "ghost-proxy.authSecret" . }} -o jsonpath='{.data.{{ include "ghost-proxy.authKey" . }}}' | base64 -d; echo
+{{- $port := include "ghost-proxy.testListener" . }}
+{{- if $port }}
+
+2. Try it from your machine:
+
+   export GHOST_AUTH=$(kubectl -n {{ .Release.Namespace }} get secret {{ include "ghost-proxy.authSecret" . }} -o jsonpath='{.data.{{ include "ghost-proxy.authKey" . }}}' | base64 -d)
+   kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "ghost-proxy.fullname" . }} {{ $port }}:{{ $port }} &
+   curl -x "http://$GHOST_AUTH@127.0.0.1:{{ $port }}" https://example.com
+
+   From inside the cluster: http://USER:PASSWORD@{{ include "ghost-proxy.fullname" . }}.{{ .Release.Namespace }}.svc:{{ $port }}
+{{- end }}
+{{- if eq .Values.service.type "LoadBalancer" }}
+
+The Service is a LoadBalancer: the proxy is reachable from outside the cluster. Its address:
+
+   kubectl -n {{ .Release.Namespace }} get svc {{ include "ghost-proxy.fullname" . }} -o jsonpath='{.status.loadBalancer.ingress[0]}'
+{{- if not .Values.service.loadBalancerSourceRanges }}
+
+WARNING: service.loadBalancerSourceRanges is empty, so anyone on the internet can try passwords.
+Use a TLS or WebSocket-over-TLS listener and restrict the source ranges if you can.
+{{- end }}
+{{- end }}
+{{- if .Values.metrics.enabled }}
+
+Metrics: http://{{ include "ghost-proxy.fullname" . }}.{{ .Release.Namespace }}.svc:{{ .Values.metrics.port }}/metrics (no password: keep it in the cluster)
+{{- end }}
+{{- if .Values.tests.enabled }}
+
+Check the installation:   helm test {{ .Release.Name }} -n {{ .Release.Namespace }}
+{{- end }}
+
+Logs:  kubectl -n {{ .Release.Namespace }} logs deploy/{{ include "ghost-proxy.fullname" . }} -f
+Docs:  https://github.com/extimsu/ghost-proxy/blob/v{{ .Chart.AppVersion }}/docs/how-to/kubernetes.md

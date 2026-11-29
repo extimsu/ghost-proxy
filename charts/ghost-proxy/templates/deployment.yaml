@@ -1,0 +1,202 @@
+{{- if not .Values.listeners }}
+{{- fail "listeners: at least one listener is required" }}
+{{- end }}
+{{- range .Values.listeners }}
+{{- if not .name }}{{ fail "listeners: every listener needs a name" }}{{ end }}
+{{- if not .url }}{{ fail (printf "listeners.%s: url is required" .name) }}{{ end }}
+{{- if contains "@" (regexReplaceAll "\\?.*$" .url "") }}
+{{- fail (printf "listeners.%s: put credentials in auth (GHOST_AUTH or users), not in the URL" .name) }}
+{{- end }}
+{{- end }}
+{{- $tlsSecret := include "ghost-proxy.tlsSecret" . }}
+{{- $usersSecret := include "ghost-proxy.usersSecret" . }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "ghost-proxy.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "ghost-proxy.labels" . | nindent 4 }}
+  {{- with .Values.deploymentAnnotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  revisionHistoryLimit: {{ .Values.revisionHistoryLimit }}
+  {{- with .Values.strategy }}
+  strategy:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  selector:
+    matchLabels:
+      {{- include "ghost-proxy.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      annotations:
+        # Restart the pods when their configuration changes.
+        checksum/auth: {{ include (print $.Template.BasePath "/secret.yaml") . | sha256sum }}
+        checksum/rules: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      labels:
+        {{- include "ghost-proxy.selectorLabels" . | nindent 8 }}
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      serviceAccountName: {{ include "ghost-proxy.serviceAccountName" . }}
+      automountServiceAccountToken: {{ .Values.serviceAccount.automountServiceAccountToken }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.priorityClassName }}
+      priorityClassName: {{ . }}
+      {{- end }}
+      {{- if .Values.hostNetwork }}
+      hostNetwork: true
+      dnsPolicy: {{ default "ClusterFirstWithHostNet" .Values.dnsPolicy }}
+      {{- else if .Values.dnsPolicy }}
+      dnsPolicy: {{ .Values.dnsPolicy }}
+      {{- end }}
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      containers:
+        - name: ghost-proxy
+          image: {{ include "ghost-proxy.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            {{- range .Values.listeners }}
+            - "-L"
+            - {{ .url | quote }}
+            {{- end }}
+            {{- range $i, $hop := .Values.chain }}
+            - "-F"
+            {{- if kindIs "string" $hop }}
+            - {{ $hop | quote }}
+            {{- else }}
+            - "$(GHOST_CHAIN_{{ $i }})"
+            {{- end }}
+            {{- end }}
+            {{- if .Values.metrics.enabled }}
+            - "-metrics"
+            - ":{{ .Values.metrics.port }}"
+            {{- end }}
+            {{- range .Values.extraArgs }}
+            - {{ . | quote }}
+            {{- end }}
+          env:
+            - name: GHOST_AUTH
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "ghost-proxy.authSecret" . }}
+                  key: {{ include "ghost-proxy.authKey" . }}
+            {{- range $i, $hop := .Values.chain }}
+            {{- if not (kindIs "string" $hop) }}
+            {{- if not (and $hop.secretName $hop.key) }}
+            {{- fail (printf "chain[%d]: give a URL string, or secretName and key" $i) }}
+            {{- end }}
+            - name: GHOST_CHAIN_{{ $i }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $hop.secretName }}
+                  key: {{ $hop.key }}
+            {{- end }}
+            {{- end }}
+            {{- with .Values.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          ports:
+            {{- range (include "ghost-proxy.localListeners" . | fromJsonArray) }}
+            - name: {{ .name }}
+              containerPort: {{ .port }}
+              protocol: {{ default "TCP" .protocol }}
+              {{- if $.Values.hostNetwork }}
+              hostPort: {{ .port }}
+              {{- end }}
+            {{- end }}
+            {{- range .Values.extraPorts }}
+            - name: {{ .name }}
+              containerPort: {{ .port }}
+              protocol: {{ default "TCP" .protocol }}
+            {{- end }}
+            {{- if .Values.metrics.enabled }}
+            - name: metrics
+              containerPort: {{ .Values.metrics.port }}
+              protocol: TCP
+            {{- end }}
+          {{- $probe := include "ghost-proxy.probePort" . | int }}
+          {{- if gt $probe 0 }}
+          livenessProbe:
+            tcpSocket:
+              port: {{ $probe }}
+            {{- toYaml .Values.probes.liveness | nindent 12 }}
+          readinessProbe:
+            tcpSocket:
+              port: {{ $probe }}
+            {{- toYaml .Values.probes.readiness | nindent 12 }}
+          {{- end }}
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          volumeMounts:
+            {{- if $tlsSecret }}
+            - name: tls
+              mountPath: /tls
+              readOnly: true
+            {{- end }}
+            {{- if $usersSecret }}
+            - name: users
+              mountPath: /etc/ghost/users
+              subPath: users
+              readOnly: true
+            {{- end }}
+            {{- if .Values.rules }}
+            - name: rules
+              mountPath: /etc/ghost/rules
+              readOnly: true
+            {{- end }}
+            {{- with .Values.extraVolumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+      volumes:
+        {{- if $tlsSecret }}
+        - name: tls
+          secret:
+            secretName: {{ $tlsSecret }}
+            defaultMode: 0444
+        {{- end }}
+        {{- if $usersSecret }}
+        - name: users
+          secret:
+            secretName: {{ $usersSecret }}
+            defaultMode: 0444
+        {{- end }}
+        {{- if .Values.rules }}
+        - name: rules
+          configMap:
+            name: {{ include "ghost-proxy.fullname" . }}-rules
+        {{- end }}
+        {{- with .Values.extraVolumes }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.topologySpreadConstraints }}
+      topologySpreadConstraints:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

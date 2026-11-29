@@ -1,0 +1,231 @@
+# Default values for ghost-proxy. Every key is described in charts/ghost-proxy/README.md and in
+# docs/how-to/kubernetes.md. The defaults run an HTTP proxy on 8080 and a SOCKS5 proxy on 1080,
+# reachable inside the cluster only, with a generated password.
+
+image:
+  repository: ghcr.io/extimsu/ghost-proxy
+  # Defaults to the chart's appVersion.
+  tag: ""
+  # Pin an exact image, e.g. "sha256:…". Takes precedence over tag.
+  digest: ""
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+
+nameOverride: ""
+fullnameOverride: ""
+
+# Each listener becomes one -L flag and, unless service: false, one Service port.
+#   name:     Service / container port name (lowercase, at most 15 characters)
+#   url:      the -L node URL (see docs/reference/node-url.md). Leave out credentials: they come
+#             from the GHOST_AUTH secret below, or from authFile= (see auth.users).
+#   port:     the port in the URL; the container listens on it
+#   servicePort: the Service port, if not port (e.g. 443 in front of a container port 8443)
+#   protocol: TCP (default) or UDP (for udp:// listeners)
+#   service:  false to keep the port off the Service (e.g. an rtcp:// listener has no local port)
+listeners:
+  - name: http
+    url: "http://:8080"
+    port: 8080
+  - name: socks5
+    url: "socks5://:1080"
+    port: 1080
+
+# Chain hops, one -F flag each, in order. Each entry is either a URL string, or a reference to a
+# Secret key holding the URL, so hop passwords stay out of the Deployment:
+#   - "socks5+wss://vps.example.com:443?path=/api"
+#   - secretName: vps-credentials
+#     key: hop        # value: socks5+wss://alice:secret@vps.example.com:443?path=/api
+chain: []
+
+auth:
+  # Credentials for every proxy listener without its own: the GHOST_AUTH environment variable.
+  # 1. existingSecret: a Secret with key GHOST_AUTH="user:password" (recommended for GitOps)
+  existingSecret: ""
+  existingSecretKey: GHOST_AUTH
+  # 2. username + password given here
+  # 3. username + empty password: a random 32-character password is generated once and kept
+  #    across upgrades. Read it with the command printed after install.
+  username: ghost
+  password: ""
+  # Users for authFile=: rendered into a Secret mounted at /etc/ghost/users.
+  # Add "authFile=/etc/ghost/users" to a listener URL to use them. Such a listener accepts only
+  # these users: GHOST_AUTH applies to the listeners without authFile=.
+  users: []
+  #  - name: alice
+  #    password: "at-least-12-characters"
+  # Or mount an existing Secret with a key "users" (gost's "user password" format) instead.
+  usersSecret: ""
+
+# TLS listeners (https://, socks5+tls://, wss://, mwss://) and mutual TLS.
+tls:
+  # A kubernetes.io/tls Secret (e.g. from cert-manager), mounted at /tls:
+  #   certFile=/tls/tls.crt&keyFile=/tls/tls.key   (and caFile=/tls/ca.crt for client certs)
+  secretName: ""
+  # Have cert-manager issue the Secret above (requires cert-manager).
+  certManager:
+    enabled: false
+    issuerRef:
+      kind: ClusterIssuer
+      name: ""
+    dnsNames: []
+    # For clients that connect by IP address
+    ipAddresses: []
+    duration: 2160h
+    renewBefore: 360h
+
+# Rule files for bypass= / admission=: a ConfigMap mounted at /etc/ghost/rules/<key>.
+#   bypass=/etc/ghost/rules/blocked.txt
+rules: {}
+#  blocked.txt: |
+#    .ads.example
+#    private
+
+metrics:
+  # Adds -metrics :<port> and a "metrics" Service port.
+  enabled: false
+  port: 9100
+  serviceMonitor:
+    # Requires the Prometheus Operator CRDs.
+    enabled: false
+    interval: 30s
+    scrapeTimeout: 10s
+    labels: {}
+  prometheusRule:
+    enabled: false
+    labels: {}
+    # Fire when a chain node has failed, with no success, for this long.
+    nodeDownFor: 10m
+    # Fire on more than this many failed logins per second (5 minute average).
+    authFailureRate: 1
+
+service:
+  enabled: true
+  type: ClusterIP
+  annotations: {}
+  labels: {}
+  # Keep the client's source IP (needed for the brute-force lockout, admission= and the logs to
+  # see real client addresses). Applies to NodePort and LoadBalancer Services.
+  externalTrafficPolicy: Local
+  loadBalancerIP: ""
+  loadBalancerSourceRanges: []
+  # Fixed node ports per listener name, for type NodePort: {http: 30080}
+  nodePorts: {}
+  ipFamilyPolicy: ""
+  ipFamilies: []
+
+# For ws:// and mws:// listeners behind an ingress controller that terminates TLS.
+ingress:
+  enabled: false
+  className: ""
+  annotations: {}
+    # ingress-nginx: keep WebSocket tunnels open
+    # nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+    # nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
+  # The listener (by name) the ingress sends traffic to.
+  listener: ws
+  hosts:
+    - host: proxy.example.com
+      # Must match path= on the listener (default /ws).
+      path: /ws
+  tls: []
+  #  - secretName: proxy-example-com-tls
+  #    hosts: [proxy.example.com]
+
+replicaCount: 1
+# Several replicas share nothing: each has its own lockout table and chain state.
+revisionHistoryLimit: 5
+strategy:
+  type: RollingUpdate
+  rollingUpdate:
+    maxUnavailable: 0
+    maxSurge: 1
+
+podDisruptionBudget:
+  enabled: false
+  minAvailable: 1
+
+# Required for SOCKS5 udp=true (the UDP relay uses a random port per client) and for BIND ports
+# opened by rtcp:// clients, unless you list those ports in extraPorts.
+hostNetwork: false
+dnsPolicy: ""
+
+# Extra container ports (and Service ports), e.g. the ports rtcp:// clients bind with bind=true:
+#  - name: rtcp-ssh
+#    port: 8022
+#    protocol: TCP
+extraPorts: []
+
+resources:
+  requests:
+    cpu: 50m
+    memory: 16Mi
+  limits:
+    memory: 256Mi
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 65534
+  runAsGroup: 65534
+  fsGroup: 65534
+  seccompProfile:
+    type: RuntimeDefault
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop: [ALL]
+
+# TCP probes on this listener's port (the image has no shell or HTTP endpoint to probe).
+# Empty: the first listener with a local port.
+probes:
+  listener: ""
+  liveness:
+    initialDelaySeconds: 2
+    periodSeconds: 20
+    timeoutSeconds: 3
+    failureThreshold: 3
+  readiness:
+    initialDelaySeconds: 1
+    periodSeconds: 10
+    timeoutSeconds: 3
+    failureThreshold: 2
+
+# Restrict which pods / networks may reach the proxy (requires a CNI that enforces policies).
+networkPolicy:
+  enabled: false
+  # Ingress "from" entries, e.g. [{namespaceSelector: {matchLabels: {team: a}}}, {ipBlock: {cidr: 10.0.0.0/8}}]
+  # Empty: allow from everywhere (the policy then only restricts egress, if set).
+  from: []
+  # Egress rules. Empty: egress is not restricted.
+  egress: []
+
+serviceAccount:
+  create: true
+  name: ""
+  annotations: {}
+  automountServiceAccountToken: false
+
+# On the Deployment itself, e.g. for Reloader to restart the pods when cert-manager renews the
+# certificate (ghost-proxy reads certificates at startup only):
+#   secret.reloader.stakater.com/reload: "<release>-ghost-proxy-tls"
+deploymentAnnotations: {}
+podAnnotations: {}
+podLabels: {}
+priorityClassName: ""
+terminationGracePeriodSeconds: 10
+nodeSelector: {}
+tolerations: []
+affinity: {}
+topologySpreadConstraints: []
+
+extraEnv: []
+extraArgs: []
+extraVolumes: []
+extraVolumeMounts: []
+
+# helm test: a curl pod that sends a request through the first HTTP or auto listener.
+tests:
+  enabled: true
+  image: curlimages/curl:8.17.0
+  # The URL fetched through the proxy. The Kubernetes API answers 401/403, which proves the tunnel.
+  url: https://kubernetes.default.svc/version

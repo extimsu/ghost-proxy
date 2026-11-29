@@ -1,0 +1,46 @@
+{{- if .Values.ingress.enabled }}
+{{- $port := 0 }}
+{{- range .Values.listeners }}
+{{- if eq .name $.Values.ingress.listener }}
+{{- if not (regexMatch "^(http\\+|socks5\\+|socks\\+|auto\\+)?m?ws://" (lower .url)) }}
+{{- fail (printf "ingress.listener %s: must be a ws:// or mws:// listener (the ingress terminates TLS)" .name) }}
+{{- end }}
+{{- $port = int .port }}
+{{- end }}
+{{- end }}
+{{- if eq $port 0 }}
+{{- fail (printf "ingress.listener: no listener named %q" .Values.ingress.listener) }}
+{{- end }}
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {{ include "ghost-proxy.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "ghost-proxy.labels" . | nindent 4 }}
+  {{- with .Values.ingress.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  {{- with .Values.ingress.className }}
+  ingressClassName: {{ . }}
+  {{- end }}
+  {{- with .Values.ingress.tls }}
+  tls:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  rules:
+    {{- range .Values.ingress.hosts }}
+    - host: {{ .host | quote }}
+      http:
+        paths:
+          - path: {{ default "/ws" .path }}
+            pathType: Exact
+            backend:
+              service:
+                name: {{ include "ghost-proxy.fullname" $ }}
+                port:
+                  name: {{ $.Values.ingress.listener }}
+    {{- end }}
+{{- end }}

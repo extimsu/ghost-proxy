@@ -1,0 +1,72 @@
+# Every feature at once, for helm lint / template in CI (not a sensible production setup).
+listeners:
+  - name: auto
+    url: ":8080?authFile=/etc/ghost/users&bypass=/etc/ghost/rules/blocked.txt&limiter.conn.out=10MB&climiter=500"
+    port: 8080
+  - name: socks5
+    url: "socks5://:1080?udp=true&bind=true"
+    port: 1080
+  - name: https
+    url: "https://:8443?certFile=/tls/tls.crt&keyFile=/tls/tls.key&caFile=/tls/ca.crt"
+    port: 8443
+    servicePort: 443
+  - name: ws
+    url: "mws://:8081?path=/tunnel"
+    port: 8081
+  - name: dns
+    url: "udp://:5353/1.1.1.1:53,8.8.8.8:53?ttl=30s"
+    port: 5353
+    protocol: UDP
+  - name: internal
+    url: "tcp://:2222/10.0.0.5:22"
+    port: 2222
+    service: false
+  - name: expose
+    url: "rtcp://:8022/10.0.0.6:22"
+chain:
+  - secretName: vps
+    key: hop1
+  - "socks5+wss://vps2.example.com:443?path=/api&strategy=fifo"
+auth:
+  username: admin
+  password: "a-very-long-password"
+  users:
+    - name: alice
+      password: "alice-password-123"
+    - name: bob
+      password: "bob-password-12345"
+tls:
+  certManager:
+    enabled: true
+    issuerRef: {kind: ClusterIssuer, name: letsencrypt}
+    dnsNames: [proxy.example.com]
+rules:
+  blocked.txt: |
+    private
+    .ads.example
+metrics:
+  enabled: true
+  serviceMonitor: {enabled: true, labels: {release: prometheus}}
+  prometheusRule: {enabled: true}
+service:
+  type: LoadBalancer
+  loadBalancerSourceRanges: [203.0.113.0/24]
+  nodePorts: {auto: 30080}
+ingress:
+  enabled: true
+  className: nginx
+  listener: ws
+  hosts: [{host: proxy.example.com, path: /tunnel}]
+  tls: [{secretName: proxy-tls, hosts: [proxy.example.com]}]
+replicaCount: 2
+podDisruptionBudget: {enabled: true}
+networkPolicy:
+  enabled: true
+  from: [{ipBlock: {cidr: 10.0.0.0/8}}]
+  egress: [{}]
+extraPorts:
+  - {name: rtcp-ssh, port: 9022}
+image:
+  digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
+deploymentAnnotations:
+  secret.reloader.stakater.com/reload: t-ghost-proxy-tls
