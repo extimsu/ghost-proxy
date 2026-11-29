@@ -52,6 +52,7 @@ const COPY_BUF: usize = 64 * 1024;
 const MIN_PASSWORD: usize = 12;
 const MAX_AUTH_FAILS: u32 = 5;
 const BAN_TIME: Duration = Duration::from_secs(60);
+const MAX_TRACKED_CLIENTS: usize = 65536;
 // Dead peers (cable pulled, NAT entry expired) are dropped after ~90 s instead of holding a slot forever.
 const KEEPALIVE_IDLE: Duration = Duration::from_secs(60);
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
@@ -364,9 +365,9 @@ fn banned(ip: IpAddr) -> bool {
 
 fn record_fail(ip: IpAddr) {
     let mut m = lock(&FAILS);
-    if m.len() >= 65536 {
+    if m.len() >= MAX_TRACKED_CLIENTS {
         m.retain(|_, (_, t)| t.elapsed() < BAN_TIME);
-        if m.len() >= 65536 {
+        if m.len() >= MAX_TRACKED_CLIENTS {
             return; // ponytail: table full under a distributed attack; rely on password strength
         }
     }
@@ -450,7 +451,7 @@ async fn http_connect<S: AsyncRead + AsyncWrite + Unpin + ?Sized>(
     // Read byte-by-byte so no tunneled payload gets swallowed past the head.
     let mut head = Vec::new();
     while !head.ends_with(b"\r\n\r\n") {
-        if head.len() as u64 > MAX_HEAD {
+        if head.len() as u64 >= MAX_HEAD {
             return Err(err("http: response head too large"));
         }
         head.push(s.read_u8().await?);
@@ -625,12 +626,13 @@ async fn http_serve(c: Stream, node: &Node, chain: &[Node]) -> io::Result<Sessio
     let mut total = 0;
     loop {
         let mut line = String::new();
-        let n = (&mut r).take(MAX_HEAD - total).read_line(&mut line).await?;
-        if n == 0 {
+        total += (&mut r).take(MAX_HEAD - total).read_line(&mut line).await? as u64;
+        // A line without its '\n' was cut off by EOF or by the size limit.
+        let Some(line) = line.strip_suffix('\n') else {
             return Err(err("http: truncated or oversized request head"));
-        }
-        total += n as u64;
-        let line = line.trim_end_matches(['\r', '\n']);
+        };
+        // Strip exactly one CR: any other CR is caught below as a bare CR.
+        let line = line.strip_suffix('\r').unwrap_or(line);
         if line.is_empty() {
             break;
         }
@@ -845,10 +847,14 @@ async fn main() {
     }
 
     let chain = Arc::new(chain);
-    for node in listen {
+    for mut node in listen {
         let l = TcpListener::bind(&node.addr)
             .await
             .unwrap_or_else(|e| die(&format!("bind {}: {e}", node.addr)));
+        // Log the real address, so port 0 shows the port the OS picked.
+        if let Ok(a) = l.local_addr() {
+            node.addr = a.to_string();
+        }
         eprintln!("listening {}://{}", node.name(), node.addr);
         tokio::spawn(serve(l, Arc::new(node), chain.clone()));
     }
@@ -862,194 +868,4 @@ async fn main() {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    async fn spawn(node: &str, chain: &[String]) -> String {
-        let mut n = Node::parse(node).unwrap();
-        if n.tls {
-            tls::setup_server(&mut n).unwrap();
-        }
-        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        n.addr = l.local_addr().unwrap().to_string();
-        let chain = chain
-            .iter()
-            .map(|c| {
-                let mut c = Node::parse(c).unwrap();
-                if c.tls {
-                    tls::setup_client(&mut c).unwrap();
-                }
-                c
-            })
-            .collect();
-        let addr = n.addr.clone();
-        tokio::spawn(serve(l, Arc::new(n), Arc::new(chain)));
-        addr
-    }
-
-    #[test]
-    fn parse() {
-        let n = Node::parse("socks5://u:p@w@:1080").unwrap();
-        assert_eq!(
-            (n.scheme.as_str(), n.tls, n.auth),
-            ("socks5", false, Some(("u".into(), "p@w".into())))
-        );
-        assert_eq!((n.addr.as_str(), n.target), ("0.0.0.0:1080", None));
-        let n = Node::parse("tcp://:8080/10.0.0.1:80").unwrap();
-        assert_eq!(
-            (n.addr.as_str(), n.target.as_deref()),
-            ("0.0.0.0:8080", Some("10.0.0.1:80"))
-        );
-        assert_eq!(Node::parse(":8080").unwrap().scheme, "auto");
-        assert!(Node::parse("http://nohost").is_err());
-        let n = Node::parse("HTTPS://u:p?x@[::1]:8443?certFile=/c.pem&keyFile=/k.pem").unwrap();
-        assert_eq!(
-            (n.scheme.as_str(), n.tls, n.addr.as_str()),
-            ("http", true, "[::1]:8443")
-        );
-        assert_eq!(
-            (n.auth.clone().unwrap().1.as_str(), n.param("cert"), n.param("key")),
-            ("p?x", Some("/c.pem"), Some("/k.pem"))
-        );
-        assert_eq!(Node::parse("socks+tls://h:1").unwrap().name(), "socks5+tls");
-        assert!(Node::parse("https://:1?cert_file=x").is_err());
-        assert_eq!(base64(b"u:p"), "dTpw");
-        assert_eq!(base64(b"ab"), "YWI=");
-        assert!(ct_eq(b"secret", b"secret"));
-        assert!(!ct_eq(b"secre", b"secret") && !ct_eq(b"secretx", b"secret") && !ct_eq(b"secreT", b"secret"));
-        assert!(!ct_eq(b"", b"secret"));
-        assert_eq!(
-            ban_key("2001:db8::1".parse().unwrap()),
-            ban_key("2001:db8::ffff:1".parse().unwrap())
-        );
-        let ip: IpAddr = "192.0.2.1".parse().unwrap();
-        let slots: Vec<_> = (0..MAX_HANDSHAKES_PER_IP)
-            .map(|_| HandshakeSlot::take(ip).unwrap())
-            .collect();
-        assert!(HandshakeSlot::take(ip).is_none());
-        drop(slots);
-        assert!(HandshakeSlot::take(ip).is_some() && !lock(&HANDSHAKES).contains_key(&ip));
-    }
-
-    #[tokio::test]
-    async fn end_to_end() {
-        let echo = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let echo_addr = echo.local_addr().unwrap().to_string();
-        tokio::spawn(async move {
-            loop {
-                let (mut s, _) = echo.accept().await.unwrap();
-                tokio::spawn(async move {
-                    let (mut r, mut w) = s.split();
-                    let _ = tokio::io::copy(&mut r, &mut w).await;
-                });
-            }
-        });
-
-        // tcp forward -> socks5 (auto) -> http (auth) [-> https (auth) -> socks5+tls (auth)] -> echo
-        let http = spawn("http://u:p@:0", &[]).await;
-        let auto = spawn(":0", &[]).await;
-        #[cfg_attr(not(feature = "tls"), allow(unused_mut))]
-        let mut hops = vec![format!("socks5://{auto}"), format!("http://u:p@{http}")];
-        #[cfg(feature = "tls")]
-        let tls_dir = {
-            // self-signed cert for "localhost", used as its own CA by the chain
-            let dir = env::temp_dir().join(format!("ghost-proxy-test-{}", std::process::id()));
-            std::fs::create_dir_all(&dir).unwrap();
-            let ck = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-            let (cert, key) = (dir.join("cert.pem"), dir.join("key.pem"));
-            std::fs::write(&cert, ck.cert.pem()).unwrap();
-            std::fs::write(&key, ck.signing_key.serialize_pem()).unwrap();
-            let (cert, key) = (cert.display(), key.display());
-            let https = spawn(&format!("https://u:p@:0?certFile={cert}&keyFile={key}"), &[]).await;
-            let stls = spawn(&format!("socks5+tls://u:p@:0?certFile={cert}&keyFile={key}"), &[]).await;
-            let local = |a: &str| a.replace("127.0.0.1", "localhost");
-            hops.push(format!("https://u:p@{}?caFile={cert}", local(&https)));
-            hops.push(format!("socks5+tls://u:p@{}?caFile={cert}", local(&stls)));
-
-            // a TLS hop without the right CA (public roots only) fails instead of trusting the server
-            let untrusted = spawn(
-                &format!("tcp://:0/{echo_addr}"),
-                &[format!("https://u:p@{}", local(&https))],
-            )
-            .await;
-            let mut s = TcpStream::connect(&untrusted).await.unwrap();
-            assert!(s.read_u8().await.is_err());
-            dir.clone()
-        };
-        let tcp = spawn(&format!("tcp://:0/{echo_addr}"), &hops).await;
-        let mut s = TcpStream::connect(&tcp).await.unwrap();
-        s.write_all(b"ping").await.unwrap();
-        let mut buf = [0u8; 4];
-        s.read_exact(&mut buf).await.unwrap();
-        assert_eq!(&buf, b"ping");
-
-        // plain HTTP proxying rewrites to origin-form; echo reflects it back
-        let mut s = TcpStream::connect(&auto).await.unwrap();
-        let req =
-            format!("GET http://{echo_addr}/x HTTP/1.1\r\nHost: {echo_addr}\r\nProxy-Connection: keep-alive\r\n\r\n");
-        s.write_all(req.as_bytes()).await.unwrap();
-        let mut buf = [0u8; 17];
-        s.read_exact(&mut buf).await.unwrap();
-        assert_eq!(&buf, b"GET /x HTTP/1.1\r\n");
-
-        // auth is enforced on both protocols
-        let bad_http = Node::parse(&format!("http://u:bad@{http}")).unwrap();
-        assert!(
-            http_connect(&mut TcpStream::connect(&http).await.unwrap(), &bad_http, &echo_addr)
-                .await
-                .is_err()
-        );
-        let socks = spawn("socks5://u:p@:0", &[]).await;
-        let good = Node::parse(&format!("socks5://u:p@{socks}")).unwrap();
-        let bad = Node::parse(&format!("socks5://u:x@{socks}")).unwrap();
-        socks5_connect(&mut TcpStream::connect(&socks).await.unwrap(), &good, &echo_addr)
-            .await
-            .unwrap();
-        assert!(
-            socks5_connect(&mut TcpStream::connect(&socks).await.unwrap(), &bad, &echo_addr)
-                .await
-                .is_err()
-        );
-
-        // smuggling vectors are rejected with 400
-        for evil in ["X: a\rTransfer-Encoding: chunked", " folded", "X: a\0b"] {
-            let mut s = TcpStream::connect(&auto).await.unwrap();
-            s.write_all(format!("GET http://{echo_addr}/ HTTP/1.1\r\n{evil}\r\n\r\n").as_bytes())
-                .await
-                .unwrap();
-            let mut buf = [0u8; 12];
-            s.read_exact(&mut buf).await.unwrap();
-            assert_eq!(&buf, b"HTTP/1.1 400", "{evil:?}");
-        }
-
-        // lowercase "basic" scheme is accepted
-        let mut s = TcpStream::connect(&http).await.unwrap();
-        s.write_all(format!("CONNECT {echo_addr} HTTP/1.1\r\nProxy-Authorization: basic dTpw\r\n\r\n").as_bytes())
-            .await
-            .unwrap();
-        let mut buf = [0u8; 12];
-        s.read_exact(&mut buf).await.unwrap();
-        assert_eq!(&buf, b"HTTP/1.1 200");
-
-        // 2 failures so far; after MAX_AUTH_FAILS even correct credentials are refused
-        for _ in 2..MAX_AUTH_FAILS {
-            assert!(
-                socks5_connect(&mut TcpStream::connect(&socks).await.unwrap(), &bad, &echo_addr)
-                    .await
-                    .is_err()
-            );
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await; // let the server record the last failure
-        assert!(
-            socks5_connect(&mut TcpStream::connect(&socks).await.unwrap(), &good, &echo_addr)
-                .await
-                .is_err()
-        );
-        lock(&FAILS).clear();
-        socks5_connect(&mut TcpStream::connect(&socks).await.unwrap(), &good, &echo_addr)
-            .await
-            .unwrap();
-        #[cfg(feature = "tls")]
-        let _ = std::fs::remove_dir_all(&tls_dir);
-    }
-}
+mod tests;

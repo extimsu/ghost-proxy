@@ -1,0 +1,279 @@
+//! Black-box tests of the compiled binary: argument validation, exit codes, and a real
+//! proxied connection followed by a clean SIGTERM shutdown.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::mpsc;
+use std::time::Duration;
+
+const BIN: &str = env!("CARGO_BIN_EXE_ghost-proxy");
+const AUTH: &str = "alice:correct-horse-battery";
+
+fn run(args: &[&str], auth: Option<&str>) -> Output {
+    let mut cmd = Command::new(BIN);
+    cmd.args(args).env_remove("GHOST_AUTH");
+    if let Some(a) = auth {
+        cmd.env("GHOST_AUTH", a);
+    }
+    let child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let pid = child.id().to_string();
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || tx.send(child.wait_with_output().unwrap()));
+    rx.recv_timeout(Duration::from_secs(10)).unwrap_or_else(|_| {
+        let _ = Command::new("kill").args(["-KILL", &pid]).status();
+        panic!("{args:?} is still running after 10 s (it should have exited)")
+    })
+}
+
+/// Asserts the process failed with exit code 2 and `msg` on stderr.
+fn fails_with(args: &[&str], auth: Option<&str>, msg: &str) {
+    let out = run(args, auth);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{args:?}: {stderr}");
+    assert!(stderr.contains(msg), "{args:?}: expected {msg:?} in {stderr}");
+    assert!(stderr.contains("Usage:"), "usage is printed after the error");
+}
+
+/// Spawns the binary and waits until every listener logged "listening"; returns the bound
+/// addresses in -L order. Listen on port 0 so parallel tests never race for a port.
+fn start(args: &[&str], auth: Option<&str>) -> (Child, mpsc::Receiver<String>, Vec<String>) {
+    let mut cmd = Command::new(BIN);
+    cmd.args(args).env_remove("GHOST_AUTH");
+    if let Some(a) = auth {
+        cmd.env("GHOST_AUTH", a);
+    }
+    let mut child = cmd.stderr(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap();
+    let (tx, rx) = mpsc::channel();
+    let stderr = child.stderr.take().unwrap();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            let _ = tx.send(line);
+        }
+    });
+    let listeners = args.iter().filter(|a| **a == "-L").count();
+    let addrs = (0..listeners)
+        .map(|_| {
+            let line = rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("listener did not start");
+            assert!(line.starts_with("listening "), "{line}");
+            line.rsplit("://").next().unwrap().to_string()
+        })
+        .collect();
+    (child, rx, addrs)
+}
+
+fn echo_server() -> String {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap().to_string();
+    std::thread::spawn(move || {
+        for mut s in l.incoming().map_while(Result::ok) {
+            std::thread::spawn(move || {
+                let mut r = s.try_clone().unwrap();
+                let _ = std::io::copy(&mut r, &mut s);
+            });
+        }
+    });
+    addr
+}
+
+fn read_head(s: &mut TcpStream) -> String {
+    let mut head = Vec::new();
+    let mut b = [0u8];
+    while !head.ends_with(b"\r\n\r\n") {
+        s.read_exact(&mut b).unwrap();
+        head.push(b[0]);
+    }
+    String::from_utf8(head).unwrap()
+}
+
+#[test]
+fn help_and_version() {
+    for flag in ["-h", "--help"] {
+        let out = run(&[flag], None);
+        assert!(out.status.success());
+        assert!(String::from_utf8_lossy(&out.stdout).starts_with("Usage: ghost-proxy"));
+    }
+    for flag in ["-V", "--version"] {
+        let out = run(&[flag], None);
+        assert!(out.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            format!("ghost-proxy {}", env!("CARGO_PKG_VERSION"))
+        );
+    }
+}
+
+#[test]
+fn argument_errors() {
+    fails_with(&[], None, "at least one -L is required");
+    fails_with(&["-x"], None, "unknown flag -x");
+    fails_with(&["-L"], None, "-L needs a value");
+    fails_with(&["-L", ":1", "-F"], Some(AUTH), "-F needs a value");
+    fails_with(&["-L", "http://nohost"], None, "invalid host:port");
+    fails_with(&["-L", "quic://:1"], Some(AUTH), "unsupported listener scheme quic");
+    fails_with(
+        &["-L", ":1", "-F", "tcp://h:1"],
+        Some(AUTH),
+        "unsupported chain scheme tcp",
+    );
+    fails_with(&["-L", "tcp://:1"], None, "tcp:// listener needs a /host:port target");
+    fails_with(
+        &["-L", "tcp://:1/nohost"],
+        None,
+        "tcp:// listener needs a /host:port target",
+    );
+}
+
+#[test]
+fn credentials_are_mandatory_and_validated() {
+    for scheme in ["", "http://", "socks5://", "auto://"] {
+        fails_with(&["-L", &format!("{scheme}:1")], None, "has no credentials");
+    }
+    fails_with(
+        &["-L", ":1"],
+        Some("short:12345678901"),
+        "password must be 12-255 bytes",
+    );
+    fails_with(&["-L", "u:12345678901@:1"], None, "password must be 12-255 bytes");
+    fails_with(
+        &["-L", ":1"],
+        Some(":correct-horse-battery"),
+        "username must be 1-255 bytes",
+    );
+    fails_with(&["-L", ":1"], Some("no-colon"), "GHOST_AUTH must be user:pass");
+    fails_with(&["-L", "u@:1"], None, "password must be");
+}
+
+#[test]
+fn tls_option_errors() {
+    fails_with(&["-L", "auto+tls://:1"], Some(AUTH), "auto mode cannot use TLS");
+    fails_with(
+        &["-L", "http://:1?certFile=/c&keyFile=/k"],
+        Some(AUTH),
+        "certFile/keyFile need a TLS scheme",
+    );
+    fails_with(
+        &["-L", ":1", "-F", "http://h:1?caFile=/c"],
+        Some(AUTH),
+        "caFile needs a TLS scheme",
+    );
+    fails_with(&["-L", "https://:1?certfile=/c"], Some(AUTH), "unknown parameter");
+    if cfg!(feature = "tls") {
+        fails_with(&["-L", "https://:1"], Some(AUTH), "needs certFile= and keyFile=");
+        fails_with(
+            &["-L", "https://:1?certFile=/nonexistent&keyFile=/k"],
+            Some(AUTH),
+            "/nonexistent",
+        );
+    } else {
+        fails_with(
+            &["-L", "https://:1?certFile=/c&keyFile=/k"],
+            Some(AUTH),
+            "built without TLS support",
+        );
+    }
+}
+
+#[test]
+fn credential_length_limits_are_exact() {
+    // Credentials that pass validation get as far as bind, which fails on a taken port.
+    let taken = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = format!("http://{}", taken.local_addr().unwrap());
+    let (u, p) = ("u".repeat(255), "p".repeat(255));
+    for ok in [
+        format!("u:{}", "p".repeat(12)),
+        format!("{u}:{}", "p".repeat(12)),
+        format!("u:{p}"),
+    ] {
+        fails_with(&["-L", &addr], Some(&ok), "bind 127.0.0.1:");
+    }
+    fails_with(
+        &["-L", &addr],
+        Some(&format!("{u}u:{}", "p".repeat(12))),
+        "username must be 1-255 bytes",
+    );
+    fails_with(
+        &["-L", &addr],
+        Some(&format!("u:{p}p")),
+        "password must be 12-255 bytes",
+    );
+}
+
+#[test]
+fn bind_failure_exits_2() {
+    let taken = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = taken.local_addr().unwrap().to_string();
+    fails_with(&["-L", &format!("http://{addr}")], Some(AUTH), &format!("bind {addr}"));
+}
+
+#[test]
+fn tcp_forward_needs_no_credentials() {
+    let echo = echo_server();
+    let (mut child, _logs, addrs) = start(&["-L", &format!("tcp://127.0.0.1:0/{echo}")], None);
+    let mut s = TcpStream::connect(&addrs[0]).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    s.write_all(b"fwd").unwrap();
+    let mut buf = [0u8; 3];
+    s.read_exact(&mut buf).unwrap();
+    assert_eq!(&buf, b"fwd");
+    child.kill().unwrap();
+    let _ = child.wait();
+}
+
+#[test]
+fn proxies_traffic_logs_it_and_stops_cleanly_on_sigterm() {
+    let echo = echo_server();
+    let (mut child, logs, addrs) = start(&["-L", "http://127.0.0.1:0", "-L", "socks5://127.0.0.1:0"], Some(AUTH));
+    let (http, socks) = (&addrs[0], &addrs[1]);
+    assert!(!http.ends_with(":0"), "the log shows the port the OS assigned: {http}");
+
+    // HTTP CONNECT with GHOST_AUTH credentials
+    let mut s = TcpStream::connect(http).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    // alice:correct-horse-battery
+    write!(
+        s,
+        "CONNECT {echo} HTTP/1.1\r\nProxy-Authorization: Basic YWxpY2U6Y29ycmVjdC1ob3JzZS1iYXR0ZXJ5\r\n\r\n"
+    )
+    .unwrap();
+    assert_eq!(read_head(&mut s), "HTTP/1.1 200 Connection established\r\n\r\n");
+    s.write_all(b"hello").unwrap();
+    let mut buf = [0u8; 5];
+    s.read_exact(&mut buf).unwrap();
+    assert_eq!(&buf, b"hello");
+    let line = logs.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(line.contains(&format!("-> http://{http} -> {echo}")), "{line}");
+
+    // wrong password is refused and logged
+    let mut s = TcpStream::connect(socks).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    s.write_all(&[5, 1, 2, 1, 5, b'a', b'l', b'i', b'c', b'e', 2, b'n', b'o'])
+        .unwrap();
+    let mut reply = [0u8; 4];
+    s.read_exact(&mut reply).unwrap();
+    assert_eq!(reply, [5, 2, 1, 1]);
+    let line = logs.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(line.ends_with("socks5: authentication failed"), "{line}");
+    let logged: String = std::iter::from_fn(|| logs.try_recv().ok()).collect();
+    assert!(
+        !logged.contains("correct-horse-battery"),
+        "passwords never appear in logs"
+    );
+
+    // SIGTERM (what `docker stop` sends) exits 0 at once
+    assert!(
+        Command::new("kill")
+            .args(["-TERM", &child.id().to_string()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || tx.send(child.wait().unwrap()).unwrap());
+    let status = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("did not exit after SIGTERM");
+    assert!(status.success(), "{status}");
+}

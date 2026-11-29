@@ -6,6 +6,23 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- A request header line ending in a bare CR just before the CRLF (`X: a\r\r\n`) is now
+  rejected with 400 like every other bare CR, instead of being silently trimmed.
+- An upstream HTTP proxy's CONNECT response head is limited to 16 KiB exactly, matching
+  the limit on incoming requests (it allowed one extra byte).
+
+### Changed
+
+- The `listening` log line shows the bound address, so `-L :0` reports the port the OS
+  picked.
+
+### Added
+
+- Unit tests for parsing, auth, lockout, both protocols in each direction and TLS, plus
+  tests that run the compiled binary.
+
 ## [0.1.0] - 2026-11-29
 
 First release.

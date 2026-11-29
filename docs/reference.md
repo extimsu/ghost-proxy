@@ -137,7 +137,7 @@ Everything is written to **stderr**. There are no log levels.
 
 | Line | Meaning |
 |---|---|
-| `listening <scheme>://<addr>` | A listener started. |
+| `listening <scheme>://<addr>` | A listener started. `<addr>` is the bound address, so port `0` shows the port the OS assigned. |
 | `<client> -> <scheme>://<listen-addr> -> <target>` | A connection was set up and data is flowing. `auto` listeners log `auto://`. |
 | `<client>: <error>` | The handshake failed, e.g. `http: proxy authentication failed`, `dial 10.0.0.9:80: timed out`. |
 | `<client>: handshake timed out` | The client or the chain took longer than 30 s. |
