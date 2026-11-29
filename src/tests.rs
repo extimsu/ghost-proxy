@@ -2,6 +2,7 @@
 //! `duplex` pipes; listener-level behaviour runs over real loopback TCP.
 
 use super::*;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use tokio::io::{DuplexStream, duplex};
 use tokio::sync::RwLock;
 
@@ -29,25 +30,30 @@ fn node(s: &str) -> Node {
 
 /// Start `serve()` for `listen` (port replaced by a free one) with the given chain; returns its address.
 async fn spawn(listen: &str, chain: &[String]) -> String {
+    spawn_full(listen, chain).await.0
+}
+
+/// `spawn`, also returning the listener and its chain (for their counters).
+async fn spawn_full(listen: &str, chain: &[String]) -> (String, Arc<Node>, Arc<Vec<Hop>>) {
     let mut n = node(listen);
     if n.tls {
         tls::setup_server(&mut n).unwrap();
     }
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     n.addr = l.local_addr().unwrap().to_string();
-    let chain = chain
+    let chain: Vec<Hop> = chain
         .iter()
         .map(|c| {
             let mut c = node(c);
             if c.tls {
                 tls::setup_client(&mut c).unwrap();
             }
-            c
+            Hop::new(c)
         })
         .collect();
-    let addr = n.addr.clone();
-    tokio::spawn(serve(l, Arc::new(n), Arc::new(chain)));
-    addr
+    let (n, chain) = (Arc::new(n), Arc::new(chain));
+    tokio::spawn(serve(l, n.clone(), chain.clone()));
+    (n.addr.clone(), n, chain)
 }
 
 /// A TCP echo server; returns its address.
@@ -1373,12 +1379,12 @@ async fn bypass_rules_refuse_targets_by_name_before_dialing_a_chain() {
     };
     // the hop is a closed port: a denied target is refused without trying to reach it
     let hop = node(&format!("http://{}", closed_port().await));
-    let e = within(dial(std::slice::from_ref(&hop), "a.blocked.test:443", &policy))
+    let e = within(dial(&[hop.clone().into()], "a.blocked.test:443", &policy))
         .await
         .err()
         .unwrap();
     assert!(is_denied(&e), "{e}");
-    let e = within(dial(&[hop], "ok.test:443", &policy)).await.err().unwrap();
+    let e = within(dial(&[hop.into()], "ok.test:443", &policy)).await.err().unwrap();
     assert!(!is_denied(&e), "{e}");
 }
 
@@ -1515,7 +1521,7 @@ async fn chain_reports_a_refusing_hop() {
     let _l = LOOPBACK.read().await;
     let http = spawn("http://u:p@:0", &[]).await;
     let e = within(dial(
-        &[node(&format!("http://u:wrong@{http}"))],
+        &[node(&format!("http://u:wrong@{http}")).into()],
         "h:1",
         &Policy::default(),
     ))
@@ -1524,7 +1530,10 @@ async fn chain_reports_a_refusing_hop() {
     .unwrap();
     assert!(e.to_string().contains("407"), "{e}");
     let closed = node(&format!("http://{}", closed_port().await));
-    let e = within(dial(&[closed], "h:1", &Policy::default())).await.err().unwrap();
+    let e = within(dial(&[closed.into()], "h:1", &Policy::default()))
+        .await
+        .err()
+        .unwrap();
     assert_eq!(e.kind(), io::ErrorKind::ConnectionRefused);
 }
 
@@ -1603,7 +1612,7 @@ async fn admission_drops_clients_before_the_handshake() {
     assert_eq!(within(s.read(&mut b)).await.unwrap(), 0, "closed without a word");
     let admitted = spawn("http://u:password-123@:0?admission=~127.0.0.1", &[]).await;
     let hop = node(&format!("http://u:password-123@{admitted}"));
-    let mut s = within(dial(&[hop], &echo, &Policy::default())).await.unwrap();
+    let mut s = within(dial(&[hop.into()], &echo, &Policy::default())).await.unwrap();
     echo_roundtrip(&mut s, b"in").await;
 }
 
@@ -1613,7 +1622,7 @@ async fn climiter_caps_concurrent_connections_per_listener() {
     let echo = echo_server().await;
     let proxy = spawn("http://u:password-123@:0?climiter=1", &[]).await;
     let hop = node(&format!("http://u:password-123@{proxy}"));
-    let mut first = within(dial(std::slice::from_ref(&hop), &echo, &Policy::default()))
+    let mut first = within(dial(&[hop.clone().into()], &echo, &Policy::default()))
         .await
         .unwrap();
     echo_roundtrip(&mut first, b"1").await;
@@ -1624,7 +1633,7 @@ async fn climiter_caps_concurrent_connections_per_listener() {
     // the slot frees once the first connection ends
     let mut ok = false;
     for _ in 0..50 {
-        if let Ok(mut s) = within(dial(std::slice::from_ref(&hop), &echo, &Policy::default())).await {
+        if let Ok(mut s) = within(dial(&[hop.clone().into()], &echo, &Policy::default())).await {
             echo_roundtrip(&mut s, b"2").await;
             ok = true;
             break;
@@ -1632,6 +1641,423 @@ async fn climiter_caps_concurrent_connections_per_listener() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert!(ok, "slot was released");
+}
+
+// ---------- chain hops with several nodes, chain bypass, metrics ----------
+
+#[test]
+fn parse_hops_with_several_nodes() {
+    let n = node("socks5://u:p@a:1,b:2,[::1]:3?strategy=fifo&maxFails=2&failTimeout=1500ms&bypass=*.lan");
+    assert_eq!(n.addrs, ["a:1", "b:2", "[::1]:3"]);
+    assert_eq!(n.addr, "a:1");
+    assert_eq!(
+        (n.strategy, n.max_fails, n.fail_timeout),
+        (Strategy::Fifo, 2, Duration::from_millis(1500))
+    );
+    let d = node("http://h:1");
+    assert_eq!(
+        (d.strategy, d.max_fails, d.fail_timeout),
+        (Strategy::Round, 1, Duration::from_secs(30))
+    );
+    for (v, st) in [
+        ("round", Strategy::Round),
+        ("rr", Strategy::Round),
+        ("random", Strategy::Random),
+        ("rand", Strategy::Random),
+        ("fifo", Strategy::Fifo),
+        ("ha", Strategy::Fifo),
+    ] {
+        assert_eq!(node(&format!("http://h:1?strategy={v}")).strategy, st);
+    }
+    for (bad, msg) in [
+        ("http://a:1,b", "invalid host:port"),
+        ("http://a:1,", "invalid host:port"),
+        ("http://h:1?strategy=hash", "not round, random or fifo"),
+        ("http://h:1?maxFails=0", "positive number"),
+        ("http://h:1?failTimeout=5x", "bad duration"),
+    ] {
+        let e = Node::parse(bad).unwrap_err();
+        assert!(e.contains(msg), "{bad}: {e}");
+    }
+    let hop = Hop::new(n);
+    assert_eq!(
+        hop.nodes.iter().map(|n| n.addr.as_str()).collect::<Vec<_>>(),
+        ["a:1", "b:2", "[::1]:3"]
+    );
+    assert!(
+        hop.nodes
+            .iter()
+            .all(|n| n.addrs.len() == 1 && n.auth == Some(("u".into(), "p".into())))
+    );
+    assert!(
+        !Arc::ptr_eq(&hop.nodes[0].stats, &hop.nodes[1].stats),
+        "each node counts on its own"
+    );
+}
+
+#[test]
+fn parse_duration_units() {
+    for (v, d) in [
+        ("0", 0),
+        ("7", 7000),
+        ("7s", 7000),
+        ("250ms", 250),
+        ("2m", 120_000),
+        ("1h", 3_600_000),
+    ] {
+        assert_eq!(parse_duration(v), Ok(Duration::from_millis(d)), "{v}");
+    }
+    for bad in ["", "s", "1.5s", "-1s", "10 s", "1d", "99999999999999999999h"] {
+        assert!(parse_duration(bad).is_err(), "{bad}");
+    }
+}
+
+fn hop_of(n: usize, params: &str) -> Hop {
+    let addrs: Vec<String> = (1..=n).map(|i| format!("h{i}:1")).collect();
+    Hop::new(node(&format!("http://{}?{params}", addrs.join(","))))
+}
+
+#[test]
+fn hop_strategies_pick_nodes() {
+    let round = hop_of(3, "strategy=round");
+    assert_eq!((0..6).map(|_| round.pick()).collect::<Vec<_>>(), [0, 1, 2, 0, 1, 2]);
+    let fifo = hop_of(3, "strategy=fifo");
+    assert!((0..5).all(|_| fifo.pick() == 0));
+    let random = hop_of(3, "strategy=random");
+    let mut seen = [0; 3];
+    for _ in 0..300 {
+        seen[random.pick()] += 1;
+    }
+    assert!(seen.iter().all(|&c| c > 50), "roughly uniform: {seen:?}");
+}
+
+#[test]
+fn hop_skips_failed_nodes_until_fail_timeout() {
+    let h = hop_of(3, "strategy=fifo&failTimeout=100ms");
+    h.failed(0);
+    assert!(!h.available(0) && h.available(1));
+    assert_eq!(h.pick(), 1);
+    h.failed(1);
+    assert_eq!(h.pick(), 2);
+    h.failed(2);
+    assert_eq!(h.pick(), 0, "all down: use them anyway, by strategy");
+    std::thread::sleep(Duration::from_millis(120));
+    assert!(h.available(0) && h.available(1), "back after failTimeout");
+    h.failed(0);
+    assert!(!h.available(0), "one more failure takes it out again");
+    h.succeeded(0);
+    assert!(h.available(0), "a success resets the count");
+    assert_eq!(h.nodes[0].stats.errors.load(Relaxed), 2);
+    assert_eq!(h.nodes[0].stats.conns.load(Relaxed), 1);
+
+    let tolerant = hop_of(2, "strategy=fifo&maxFails=2");
+    tolerant.failed(0);
+    assert!(tolerant.available(0), "maxFails=2 allows one failure");
+    tolerant.failed(0);
+    assert!(!tolerant.available(0));
+    // with every node down, round robin and random still pick a node that exists
+    for strategy in ["round", "random"] {
+        let h = hop_of(3, &format!("strategy={strategy}"));
+        (0..3).for_each(|i| h.failed(i));
+        assert!((0..20).all(|_| h.pick() < 3), "{strategy}");
+    }
+    let all_down = hop_of(3, "strategy=round");
+    (0..3).for_each(|i| all_down.failed(i));
+    assert_eq!((0..4).map(|_| all_down.pick()).collect::<Vec<_>>(), [0, 1, 2, 0]);
+    // round robin goes around unavailable nodes too
+    let round = hop_of(3, "strategy=round");
+    round.failed(1);
+    assert_eq!((0..4).map(|_| round.pick()).collect::<Vec<_>>(), [0, 2, 2, 0]);
+}
+
+#[test]
+fn hop_bypass_rules() {
+    let black = Hop::new(node("http://h:1?bypass=.lan,10.0.0.0/8"));
+    assert!(black.skips("nas.lan") && black.skips("10.1.2.3") && !black.skips("example.com"));
+    let white = Hop::new(node("http://h:1?bypass=~.corp.com"));
+    assert!(!white.skips("git.corp.com") && white.skips("example.com"));
+    assert!(!Hop::new(node("http://h:1")).skips("anything"));
+}
+
+#[tokio::test]
+async fn dial_fails_over_to_another_node_and_remembers() {
+    let _l = LOOPBACK.read().await;
+    let echo = echo_server().await;
+    let good = spawn("http://u:password-123@:0", &[]).await;
+    let dead = closed_port().await;
+    let chain = [Hop::new(node(&format!(
+        "http://u:password-123@{dead},{good}?strategy=fifo"
+    )))];
+    let mut s = within(dial(&chain, &echo, &Policy::default())).await.unwrap();
+    echo_roundtrip(&mut s, b"via the second node").await;
+    let stat = |i: usize| {
+        (
+            chain[0].nodes[i].stats.errors.load(Relaxed),
+            chain[0].nodes[i].stats.conns.load(Relaxed),
+        )
+    };
+    assert_eq!((stat(0), stat(1)), ((1, 0), (0, 1)));
+    // the dead node is now skipped without being tried
+    within(dial(&chain, &echo, &Policy::default())).await.unwrap();
+    assert_eq!((stat(0), stat(1)), ((1, 0), (0, 2)));
+}
+
+#[tokio::test]
+async fn dial_fails_over_when_a_node_rejects_our_credentials() {
+    let _l = LOOPBACK.read().await;
+    let echo = echo_server().await;
+    let other = spawn("http://u:other-password@:0", &[]).await;
+    let good = spawn("http://u:password-123@:0", &[]).await;
+    let chain = [Hop::new(node(&format!(
+        "http://u:password-123@{other},{good}?strategy=fifo"
+    )))];
+    let mut s = within(dial(&chain, &echo, &Policy::default())).await.unwrap();
+    echo_roundtrip(&mut s, b"407 is the node's problem").await;
+    assert!(!chain[0].available(0));
+}
+
+#[tokio::test]
+async fn dial_blames_the_next_hop_when_a_hop_cannot_reach_it() {
+    let _l = LOOPBACK.read().await;
+    let echo = echo_server().await;
+    let first = spawn("http://u:password-123@:0", &[]).await;
+    let good = spawn("socks5://u:password-123@:0", &[]).await;
+    let dead = closed_port().await;
+    let chain = [
+        Hop::new(node(&format!("http://u:password-123@{first}"))),
+        Hop::new(node(&format!("socks5://u:password-123@{dead},{good}?strategy=fifo"))),
+    ];
+    let mut s = within(dial(&chain, &echo, &Policy::default())).await.unwrap();
+    echo_roundtrip(&mut s, b"x").await;
+    assert_eq!(chain[0].nodes[0].stats.errors.load(Relaxed), 0, "the first hop is fine");
+    assert_eq!(
+        chain[1].nodes[0].stats.errors.load(Relaxed),
+        1,
+        "it could not reach the dead node"
+    );
+    assert!(!chain[1].available(0));
+}
+
+#[tokio::test]
+async fn dial_does_not_blame_nodes_for_an_unreachable_or_refused_target() {
+    let _l = LOOPBACK.read().await;
+    let (a, b) = (
+        spawn("http://u:password-123@:0", &[]).await,
+        spawn("http://u:password-123@:0", &[]).await,
+    );
+    let chain = [Hop::new(node(&format!("http://u:password-123@{a},{b}?strategy=fifo")))];
+    let e = within(dial(&chain, &closed_port().await, &Policy::default()))
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(e.kind(), io::ErrorKind::ConnectionRefused, "{e}");
+    assert!(chain[0].available(0) && chain[0].nodes[0].stats.errors.load(Relaxed) == 0);
+    assert_eq!(chain[0].nodes[1].stats.errors.load(Relaxed), 0, "and no second attempt");
+    // a hop that refuses the target by policy: 403 / SOCKS5 code 2 come back as denied
+    let echo = echo_server().await;
+    for scheme in ["http", "socks5"] {
+        let strict = spawn(&format!("{scheme}://u:password-123@:0?bypass=127.0.0.1"), &[]).await;
+        let chain = [Hop::new(node(&format!("{scheme}://u:password-123@{strict}")))];
+        let e = within(dial(&chain, &echo, &Policy::default())).await.err().unwrap();
+        assert!(is_denied(&e), "{scheme}: {e}");
+        assert!(chain[0].available(0), "{scheme}: not the node's fault");
+    }
+}
+
+#[tokio::test]
+async fn chain_bypass_sends_matching_targets_around_the_hop() {
+    let _l = LOOPBACK.read().await;
+    let echo = echo_server().await;
+    // the hop is dead: reaching the echo server proves the target went around it
+    let dead = closed_port().await;
+    for rule in ["127.0.0.1", "~10.0.0.0/8"] {
+        let chain = [Hop::new(node(&format!("http://{dead}?bypass={rule}")))];
+        let mut s = within(dial(&chain, &echo, &Policy::default())).await.unwrap();
+        echo_roundtrip(&mut s, rule.as_bytes()).await;
+    }
+    let chain = [Hop::new(node(&format!("http://{dead}?bypass=10.0.0.0/8")))];
+    assert!(
+        within(dial(&chain, &echo, &Policy::default())).await.is_err(),
+        "not bypassed: uses the dead hop"
+    );
+    // a later hop's bypass cuts the chain there; earlier hops still apply
+    let proxy = spawn("http://u:password-123@:0", &[]).await;
+    let chain = [
+        Hop::new(node(&format!("http://u:password-123@{proxy}"))),
+        Hop::new(node(&format!("http://{dead}?bypass=127.0.0.1"))),
+    ];
+    let mut s = within(dial(&chain, &echo, &Policy::default())).await.unwrap();
+    echo_roundtrip(&mut s, b"cut").await;
+    assert_eq!(chain[0].nodes[0].stats.conns.load(Relaxed), 1);
+    // going around the chain still applies the listener's own destination policy
+    let strict = Policy {
+        deny_local: true,
+        bypass: None,
+    };
+    let chain = [Hop::new(node(&format!("http://{dead}?bypass=127.0.0.1")))];
+    assert!(is_denied(&within(dial(&chain, &echo, &strict)).await.err().unwrap()));
+}
+
+#[tokio::test]
+async fn listener_counters_track_tunnels_bytes_and_failures() {
+    let _l = LOOPBACK.read().await;
+    let echo = echo_server().await;
+    let (addr, n, chain) = spawn_full("http://u:password-123@:0?bypass=10.0.0.1", &[]).await;
+    let stat = |c: &AtomicU64| c.load(Relaxed);
+    let mut s = TcpStream::connect(&addr).await.unwrap();
+    s.write_all(format!("CONNECT {echo} HTTP/1.1\r\n{AUTH}\r\n\r\n").as_bytes())
+        .await
+        .unwrap();
+    assert!(read_head(&mut s).await.starts_with("HTTP/1.1 200"));
+    echo_roundtrip(&mut s, b"12345").await;
+    assert_eq!((stat(&n.stats.conns), stat(&n.stats.active)), (1, 1));
+    assert_eq!(
+        (stat(&n.stats.bytes_in), stat(&n.stats.bytes_out)),
+        (5, 5),
+        "counted while the tunnel is open"
+    );
+    drop(s);
+    for (req, what) in [
+        (
+            format!("CONNECT {echo} HTTP/1.1\r\nProxy-Authorization: Basic eDp5\r\n\r\n"),
+            "auth",
+        ),
+        (format!("CONNECT 10.0.0.1:80 HTTP/1.1\r\n{AUTH}\r\n\r\n"), "denied"),
+    ] {
+        let mut s = TcpStream::connect(&addr).await.unwrap();
+        s.write_all(req.as_bytes()).await.unwrap();
+        read_head(&mut s).await;
+        let mut rest = Vec::new();
+        within(s.read_to_end(&mut rest)).await.unwrap();
+        let _ = what;
+    }
+    let mut ok = false;
+    for _ in 0..100 {
+        ok = stat(&n.stats.active) == 0 && stat(&n.stats.errors) == 2;
+        if ok {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(ok, "the tunnel closed and both failures were counted");
+    assert_eq!((stat(&n.stats.auth_fails), stat(&n.stats.denied)), (1, 1));
+    lock(&FAILS).remove(&ban_key("127.0.0.1".parse().unwrap()));
+
+    let text = render(std::slice::from_ref(&n), &chain);
+    let l = format!("listener=\"http://{addr}\"");
+    for line in [
+        format!("ghost_listener_connections_total{{{l}}} 1"),
+        format!("ghost_listener_connections_active{{{l}}} 0"),
+        format!("ghost_listener_handshake_errors_total{{{l}}} 2"),
+        format!("ghost_listener_auth_failures_total{{{l}}} 1"),
+        format!("ghost_listener_denied_total{{{l}}} 1"),
+        format!("ghost_listener_received_bytes_total{{{l}}} 5"),
+        format!("ghost_listener_sent_bytes_total{{{l}}} 5"),
+        format!("ghost_build_info{{version=\"{}\"}} 1", env!("CARGO_PKG_VERSION")),
+        "# TYPE ghost_listener_connections_total counter".to_string(),
+        "# TYPE ghost_listener_connections_active gauge".to_string(),
+    ] {
+        assert!(text.lines().any(|t| t == line), "missing {line:?} in\n{text}");
+    }
+}
+
+#[tokio::test]
+async fn listener_counts_connections_dropped_before_the_handshake() {
+    let _l = LOOPBACK.read().await;
+    let (addr, n, _) = spawn_full("http://u:password-123@:0?admission=127.0.0.0/8", &[]).await;
+    let mut s = TcpStream::connect(&addr).await.unwrap();
+    let mut b = [0u8; 1];
+    assert_eq!(within(s.read(&mut b)).await.unwrap(), 0);
+    assert_eq!(n.stats.dropped.load(Relaxed), 1);
+}
+
+#[tokio::test]
+async fn counted_streams_count_bytes_and_pass_flush_and_shutdown_through() {
+    use std::pin::Pin;
+    use tokio::io::ReadBuf;
+    let stats = Arc::new(Stats::default());
+    let (a, mut peer) = duplex(1024);
+    let mut c = Counted {
+        inner: Box::new(tokio::io::BufWriter::new(a)),
+        stats: stats.clone(),
+    };
+    // flush reaches the buffered stream underneath
+    c.write_all(b"buffered").await.unwrap();
+    c.flush().await.unwrap();
+    let mut got = [0u8; 8];
+    within(peer.read_exact(&mut got)).await.unwrap();
+    assert_eq!(&got, b"buffered");
+    // a read into a partly filled buffer counts only the new bytes
+    peer.write_all(b"abc").await.unwrap();
+    let mut storage = [0u8; 16];
+    let mut buf = ReadBuf::new(&mut storage);
+    buf.put_slice(b"xyz12");
+    within(std::future::poll_fn(|cx| Pin::new(&mut c).poll_read(cx, &mut buf)))
+        .await
+        .unwrap();
+    assert_eq!(buf.filled(), b"xyz12abc");
+    assert_eq!((stats.bytes_in.load(Relaxed), stats.bytes_out.load(Relaxed)), (3, 8));
+    // shutdown reaches the peer as EOF
+    c.shutdown().await.unwrap();
+    let mut rest = Vec::new();
+    within(peer.read_to_end(&mut rest)).await.unwrap();
+    assert!(rest.is_empty());
+}
+
+#[test]
+fn metrics_render_chain_nodes_and_escape_labels() {
+    let chain = [
+        Hop::new(node("socks5://a:1,b:2?strategy=fifo")),
+        Hop::new(node("https://c:3")),
+    ];
+    chain[0].failed(0);
+    chain[0].succeeded(1);
+    let text = render(&[], &chain);
+    for line in [
+        "ghost_chain_node_up{hop=\"1\",node=\"socks5://a:1\"} 0",
+        "ghost_chain_node_up{hop=\"1\",node=\"socks5://b:2\"} 1",
+        "ghost_chain_node_up{hop=\"2\",node=\"https://c:3\"} 1",
+        "ghost_chain_node_failures_total{hop=\"1\",node=\"socks5://a:1\"} 1",
+        "ghost_chain_node_connections_total{hop=\"1\",node=\"socks5://b:2\"} 1",
+        "# TYPE ghost_chain_node_up gauge",
+    ] {
+        assert!(text.lines().any(|t| t == line), "missing {line:?} in\n{text}");
+    }
+    // every sample of a family follows its own TYPE line
+    let types: Vec<&str> = text.lines().filter_map(|l| l.strip_prefix("# TYPE ")).collect();
+    assert_eq!(types.len(), 12);
+    let mut n = node("http://h:1");
+    n.addr = "a\"b\\c\nd".into();
+    let text = render(&[Arc::new(n)], &[]);
+    assert!(text.contains("listener=\"http://a\\\"b\\\\c\\nd\""), "{text}");
+}
+
+#[tokio::test]
+async fn metrics_endpoint_serves_metrics_and_404_elsewhere() {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(serve_metrics(l, Arc::new(vec![]), Arc::new(vec![])));
+    let get = |path: &'static str| async move {
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        s.write_all(format!("GET {path} HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+        let mut out = String::new();
+        within(s.read_to_string(&mut out)).await.unwrap();
+        out
+    };
+    let ok = get("/metrics").await;
+    assert!(
+        ok.starts_with("HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\n"),
+        "{ok}"
+    );
+    let body = ok.split("\r\n\r\n").nth(1).unwrap();
+    assert!(ok.contains(&format!("Content-Length: {}\r\n", body.len())));
+    assert!(body.starts_with("# HELP ghost_build_info"));
+    assert!(get("/metrics?x=1").await.starts_with("HTTP/1.1 200 OK"));
+    for other in ["/", "/metricsx", "/other"] {
+        assert!(get(other).await.starts_with("HTTP/1.1 404 Not Found"), "{other}");
+    }
 }
 
 #[cfg(feature = "tls")]
@@ -1723,12 +2149,18 @@ mod tls_tests {
         let https = spawn(&c.listener("https://u:p@"), &[]).await;
         let mut no_ca = node(&format!("https://u:p@{}", local(&https)));
         tls::setup_client(&mut no_ca).unwrap();
-        let e = within(dial(&[no_ca], "h:1", &Policy::default())).await.err().unwrap();
+        let e = within(dial(&[no_ca.into()], "h:1", &Policy::default()))
+            .await
+            .err()
+            .unwrap();
         assert!(e.to_string().contains("invalid peer certificate"), "{e}");
         // the certificate names "localhost", not 127.0.0.1
         let mut by_ip = node(&format!("https://u:p@{https}?caFile={}", c.cert));
         tls::setup_client(&mut by_ip).unwrap();
-        let e = within(dial(&[by_ip], "h:1", &Policy::default())).await.err().unwrap();
+        let e = within(dial(&[by_ip.into()], "h:1", &Policy::default()))
+            .await
+            .err()
+            .unwrap();
         assert!(e.to_string().contains("invalid peer certificate"), "{e}");
     }
 
@@ -1800,7 +2232,7 @@ mod tls_tests {
             n
         };
         let mut s = within(dial(
-            &[hop(&format!("&certFile={}&keyFile={}", client.cert, client.key))],
+            &[hop(&format!("&certFile={}&keyFile={}", client.cert, client.key)).into()],
             &echo,
             &Policy::default(),
         ))
@@ -1808,10 +2240,18 @@ mod tls_tests {
         .unwrap();
         echo_roundtrip(&mut s, b"mtls").await;
         // without a certificate, or with one the listener's caFile did not sign
-        assert!(within(dial(&[hop("")], &echo, &Policy::default())).await.is_err());
+        assert!(
+            within(dial(&[hop("").into()], &echo, &Policy::default()))
+                .await
+                .is_err()
+        );
         let stranger = TestCert::new(&["client"]);
         let with_stranger = hop(&format!("&certFile={}&keyFile={}", stranger.cert, stranger.key));
-        assert!(within(dial(&[with_stranger], &echo, &Policy::default())).await.is_err());
+        assert!(
+            within(dial(&[with_stranger.into()], &echo, &Policy::default()))
+                .await
+                .is_err()
+        );
     }
 
     #[test]

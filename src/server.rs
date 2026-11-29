@@ -9,7 +9,7 @@ pub struct Session {
     pub user: Option<String>,
 }
 
-pub async fn serve(listener: TcpListener, node: Arc<Node>, chain: Arc<Vec<Node>>) {
+pub async fn serve(listener: TcpListener, node: Arc<Node>, chain: Arc<Vec<Hop>>) {
     loop {
         // Waiting for a slot before accept() leaves excess clients in the kernel backlog.
         let permit = CONNS.acquire().await.expect("semaphore never closed");
@@ -22,17 +22,23 @@ pub async fn serve(listener: TcpListener, node: Arc<Node>, chain: Arc<Vec<Node>>
             }
         };
         // Drop silently: no handshake, no work for a refused, locked-out or flooding client.
+        let dropped = || Stats::add(&node.stats.dropped, 1);
         if node.admission.as_ref().is_some_and(|a| !a.admits(peer.ip())) || banned(peer.ip()) {
+            dropped();
             continue;
         }
         let listener_permit = match &node.limits.conns {
             Some(sem) => match sem.clone().try_acquire_owned() {
                 Ok(p) => Some(p),
-                Err(_) => continue, // climiter reached
+                Err(_) => {
+                    dropped(); // climiter reached
+                    continue;
+                }
             },
             None => None,
         };
         let Some(slot) = HandshakeSlot::take(peer.ip()) else {
+            dropped();
             continue;
         };
         let (node, chain) = (node.clone(), chain.clone());
@@ -45,21 +51,35 @@ pub async fn serve(listener: TcpListener, node: Arc<Node>, chain: Arc<Vec<Node>>
                 Ok(Ok(s)) => {
                     let user = s.user.as_deref().map(|u| format!(" {u}")).unwrap_or_default();
                     eprintln!("{peer}{user} -> {}://{} -> {}", node.name(), node.addr, s.target);
-                    let _ = relay(s.client, s.upstream, &node.limits).await;
+                    Stats::add(&node.stats.conns, 1);
+                    let _active = Active::new(&node.stats);
+                    let client = Box::new(Counted {
+                        inner: s.client,
+                        stats: node.stats.clone(),
+                    });
+                    let _ = relay(client, s.upstream, &node.limits).await;
                 }
                 Ok(Err(e)) => {
+                    Stats::add(&node.stats.errors, 1);
                     if e.kind() == io::ErrorKind::PermissionDenied {
+                        Stats::add(&node.stats.auth_fails, 1);
                         record_fail(peer.ip());
+                    }
+                    if is_denied(&e) {
+                        Stats::add(&node.stats.denied, 1);
                     }
                     eprintln!("{peer}: {e}")
                 }
-                Err(_) => eprintln!("{peer}: handshake timed out"),
+                Err(_) => {
+                    Stats::add(&node.stats.errors, 1);
+                    eprintln!("{peer}: handshake timed out")
+                }
             }
         });
     }
 }
 
-pub async fn handshake(c: TcpStream, node: &Node, chain: &[Node]) -> io::Result<Session> {
+pub async fn handshake(c: TcpStream, node: &Node, chain: &[Hop]) -> io::Result<Session> {
     if let Some(cfg) = &node.server_tls {
         let c = tls::accept(cfg, c).await?;
         return match node.scheme.as_str() {
@@ -91,7 +111,7 @@ pub async fn handshake(c: TcpStream, node: &Node, chain: &[Node]) -> io::Result<
     }
 }
 
-pub async fn http_serve(c: Stream, node: &Node, chain: &[Node]) -> io::Result<Session> {
+pub async fn http_serve(c: Stream, node: &Node, chain: &[Hop]) -> io::Result<Session> {
     pub const BAD_REQUEST: &[u8] = b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
     let mut r = BufReader::new(c);
     let mut lines = Vec::new();
@@ -201,7 +221,7 @@ pub async fn http_serve(c: Stream, node: &Node, chain: &[Node]) -> io::Result<Se
     })
 }
 
-pub async fn socks5_serve(mut c: Stream, node: &Node, chain: &[Node]) -> io::Result<Session> {
+pub async fn socks5_serve(mut c: Stream, node: &Node, chain: &[Hop]) -> io::Result<Session> {
     let mut h = [0u8; 2];
     c.read_exact(&mut h).await?;
     if h[0] != 5 {

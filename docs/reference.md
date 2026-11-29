@@ -15,7 +15,7 @@
 ## Command line
 
 ```
-ghost-proxy -L <listen-node> [-L ...] [-F <chain-node> ...]
+ghost-proxy -L <listen-node> [-L ...] [-F <chain-node> ...] [-metrics [host]:port]
 ghost-proxy -h | --help
 ghost-proxy -V | --version
 ```
@@ -23,7 +23,8 @@ ghost-proxy -V | --version
 | Flag | Repeatable | Meaning |
 |---|---|---|
 | `-L <node>` | yes, at least one required | Add a listener. All listeners run at the same time. |
-| `-F <node>` | yes, optional | Add an upstream proxy to the chain. Every listener uses the same chain, hops in the order given. |
+| `-F <node>` | yes, optional | Add a hop to the chain. Every listener uses the same chain, hops in the order given. A hop may list several nodes: `host1:port,host2:port`. |
+| `-metrics [host]:port` | no | Serve [Prometheus metrics](#metrics) at `http://host:port/metrics`. Also `--metrics`. |
 | `-h`, `--help` | — | Print usage and exit. |
 | `-V`, `--version` | — | Print `ghost-proxy <version>` and exit. |
 
@@ -47,7 +48,7 @@ shorter than 12 bytes.
 |---|---|
 | `scheme` | Case-insensitive. Defaults to `auto` when omitted. |
 | `user:pass@` | Required on proxy listeners unless `GHOST_AUTH` is set; optional on `-F` chain nodes. Splits at the **last** `@`, then at the **first** `:`, so `pass` may contain `:` and `@` but `user` may not contain `:`. Each part is at most 255 bytes. Not URL-decoded: `%40` stays `%40`. `user@` with no colon means an empty password, which listeners reject. |
-| `host` | Hostname, IPv4 address, or IPv6 address in brackets (`[::1]`). Empty means `0.0.0.0` (all IPv4 interfaces). |
+| `host` | Hostname, IPv4 address, or IPv6 address in brackets (`[::1]`). Empty means `0.0.0.0` (all IPv4 interfaces). On `-F`, a comma-separated list `host1:port,host2:port` makes one hop of several interchangeable nodes. They share the scheme, credentials and parameters. |
 | `port` | Required, 0–65535. |
 | `/target-host:port` | Required for `tcp://` listeners, ignored elsewhere. |
 | `?param=value` | See [Parameters](#parameters). Unknown parameters, parameters given twice, and parameters that would have no effect where they are given are an error. Values are not URL-decoded and cannot contain `&` or `@`. |
@@ -77,10 +78,14 @@ Examples:
 | `limiter.in=SIZE`, `limiter.out=SIZE` | proxy and `tcp` listeners | Bandwidth of the whole listener, shared by all its connections: `in` is what clients send, `out` what they receive. |
 | `limiter.conn.in=SIZE`, `limiter.conn.out=SIZE` | proxy and `tcp` listeners | The same per connection. Combines with the listener limit; the stricter one applies. |
 | `climiter=N` | proxy and `tcp` listeners | At most `N` connections at once on this listener. Further clients are closed at once. |
+| `strategy=round\|random\|fifo` | chain nodes | Which node of the hop a connection uses. `round` (default, also `rr`): each in turn. `random` (`rand`). `fifo` (`ha`): the first available one, so the others are standbys. Unavailable nodes are skipped. If every node is unavailable, all are tried anyway. |
+| `maxFails=N` | chain nodes | Failures in a row (default `1`) after which a node is unavailable. |
+| `failTimeout=DURATION` | chain nodes | How long an unavailable node rests after its last failure before it is tried again (default `30s`). |
+| `bypass=RULES` | chain nodes | Targets that go around this hop and every later one (gost's split routing): from the previous hop, or directly when it is the first hop. With `~`, only matching targets use the hop. Matched against the requested name or IP literal. |
 
 `cert`, `key`, `ca` are accepted as aliases. `SIZE` is bytes per second: a number with an
-optional unit `B`, `KB`, `MB`, `GB` (also `K`, `KiB`…), all powers of 1024. `allowLocal` takes
-`true`/`false` or `1`/`0`.
+optional unit `B`, `KB`, `MB`, `GB` (also `K`, `KiB`…), all powers of 1024. `DURATION` is a
+number with `ms`, `s` (default), `m` or `h`. `allowLocal` takes `true`/`false` or `1`/`0`.
 
 ## Rules
 
@@ -141,6 +146,20 @@ TLS schemes need the `tls` cargo feature, which is on by default. A binary built
 Hostnames are passed to the hop unresolved, so the last hop does the DNS lookup for the
 destination.
 
+### Failover
+
+When a connection through the chain fails, the node to blame is marked failed and the connection
+is retried, up to 3 attempts while some hop has another node to offer:
+
+| What failed | Blamed on |
+|---|---|
+| TCP connect or TLS handshake to a node | that node |
+| A node rejected the credentials (`407`, SOCKS5 auth failure) or broke the protocol | that node |
+| A node could not reach the next hop's node | the next node |
+| The last node could not reach the target, or refused it by policy (`403`, SOCKS5 `0x02`) | nobody: not retried, and a refusal is passed on to the client as `403` / `0x02` |
+
+A success resets a node's failure count.
+
 ## Protocol behaviour
 
 ### HTTP listener
@@ -187,6 +206,28 @@ Address types IPv4, IPv6 and domain name are all accepted. The bound address in 
 These values are constants in `src/main.rs`. Change them there and rebuild. Bandwidth and
 per-listener connection limits are [parameters](#parameters).
 
+## Metrics
+
+`-metrics [host]:port` serves Prometheus text format at `/metrics` (any other path: `404`). It has
+no authentication: bind it to `127.0.0.1` or a private network.
+
+| Metric | Type | Labels | Meaning |
+|---|---|---|---|
+| `ghost_build_info` | gauge | `version` | Always 1 |
+| `ghost_listener_connections_total` | counter | `listener` | Tunnels set up |
+| `ghost_listener_connections_active` | gauge | `listener` | Tunnels open now |
+| `ghost_listener_handshake_errors_total` | counter | `listener` | Handshakes that failed, including the two below and timeouts |
+| `ghost_listener_auth_failures_total` | counter | `listener` | Wrong credentials |
+| `ghost_listener_denied_total` | counter | `listener` | Destinations refused by policy |
+| `ghost_listener_dropped_total` | counter | `listener` | Connections closed before the handshake: `admission=`, lockout, `climiter=` or the per-client handshake limit |
+| `ghost_listener_received_bytes_total` | counter | `listener` | Bytes from clients through tunnels, counted as they flow |
+| `ghost_listener_sent_bytes_total` | counter | `listener` | Bytes to clients through tunnels |
+| `ghost_chain_node_up` | gauge | `hop`, `node` | 1 if the node is available, 0 while it rests after failures |
+| `ghost_chain_node_connections_total` | counter | `hop`, `node` | Connections set up through the node |
+| `ghost_chain_node_failures_total` | counter | `hop`, `node` | Failures blamed on the node |
+
+`listener` and `node` look like `http://0.0.0.0:8080`; `hop` counts from 1.
+
 ## Logging
 
 Everything is written to **stderr**. There are no log levels.
@@ -194,6 +235,7 @@ Everything is written to **stderr**. There are no log levels.
 | Line | Meaning |
 |---|---|
 | `listening <scheme>://<addr>` | A listener started. `<addr>` is the bound address, so port `0` shows the port the OS assigned. |
+| `metrics http://<addr>/metrics` | The metrics endpoint started. |
 | `<client> [<user>] -> <scheme>://<listen-addr> -> <target>` | A connection was set up and data is flowing. `<user>` is the user who logged in (absent on `tcp://`). `auto` listeners log `auto://`. |
 | `<client>: <error>` | The handshake failed, e.g. `http: proxy authentication failed`, `dial 10.0.0.9:80: timed out`, `127.0.0.1:22: destination not allowed`. |
 | `<client>: handshake timed out` | The client or the chain took longer than 30 s. |
@@ -258,6 +300,6 @@ Accepted by go-gost but **not** by Ghost-Proxy:
 | Proxy protocols | relay, Shadowsocks, SNI, SOCKS4/4a, HTTP/3, DNS proxy |
 | Forwarding | UDP forwarding, reverse forwarding (`rtcp`/`rudp`), SOCKS5 UDP ASSOCIATE and BIND |
 | Networking | TUN/TAP, transparent proxy (redirect/tproxy), multiplexing |
-| Operations | YAML/JSON config files, web API, metrics, hot reload, log levels |
-| Routing | Load balancing across nodes, bypass rules on chain nodes, hosts mapping, request-rate limits, per-IP limits |
+| Operations | YAML/JSON config files, web API, hot reload, log levels |
+| Routing | `hash` strategy, health probes, chain groups, hosts mapping, custom DNS resolvers, request-rate limits, per-IP limits |
 | Auth | Plugins, reloading users without a restart |

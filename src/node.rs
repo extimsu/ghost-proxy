@@ -10,12 +10,17 @@ pub struct Node {
     pub users: Vec<(String, String)>,   // who a listener lets in
     pub tokens: Vec<String>,            // base64(user:pass) per user, for HTTP Basic
     pub addr: String,
+    pub addrs: Vec<String>, // -F only: every address of the hop, `addr` is the first
     pub target: Option<String>,
     pub keys: Vec<&'static str>,       // parameters given, for validation
     pub params: Vec<(String, String)>, // TLS files: cert / key / ca
     pub policy: Policy,
     pub admission: Option<Rules>,
     pub limits: Limits,
+    pub strategy: Strategy,
+    pub max_fails: u32,
+    pub fail_timeout: Duration,
+    pub stats: Arc<Stats>,
     pub server_tls: Option<tls::Server>,
     pub client_tls: Option<tls::Client>,
 }
@@ -45,6 +50,8 @@ impl Node {
             tls,
             users: auth.iter().cloned().collect(),
             auth,
+            max_fails: 1,
+            fail_timeout: Duration::from_secs(30),
             ..Default::default()
         };
         let mut allow_local = false;
@@ -66,6 +73,9 @@ impl Node {
                 "limiter.conn.in" => "limiter.conn.in",
                 "limiter.conn.out" => "limiter.conn.out",
                 "climiter" => "climiter",
+                "strategy" => "strategy",
+                "maxFails" => "maxFails",
+                "failTimeout" => "failTimeout",
                 _ => return Err(format!("unknown parameter {k:?} in {s:?}")),
             };
             if n.keys.contains(&key) {
@@ -83,14 +93,10 @@ impl Node {
                 "limiter.out" => n.limits.listener_out = rate()?,
                 "limiter.conn.in" => n.limits.conn_in = Some(parse_size(v).map_err(bad)?),
                 "limiter.conn.out" => n.limits.conn_out = Some(parse_size(v).map_err(bad)?),
-                _ => {
-                    let max = v
-                        .parse()
-                        .ok()
-                        .filter(|&m| m > 0)
-                        .ok_or(bad("must be a positive number".into()))?;
-                    n.limits.conns = Some(Arc::new(Semaphore::new(max)));
-                }
+                "climiter" => n.limits.conns = Some(Arc::new(Semaphore::new(positive(v).map_err(bad)?))),
+                "strategy" => n.strategy = Strategy::parse(v).map_err(bad)?,
+                "maxFails" => n.max_fails = positive(v).map_err(bad)?.min(u32::MAX as usize) as u32,
+                _ => n.fail_timeout = parse_duration(v).map_err(bad)?,
             }
         }
         // Proxy clients may not reach the proxy host itself unless allowed.
@@ -101,14 +107,17 @@ impl Node {
             Some((a, _)) => (a, None),
             None => (hostpart, None),
         };
-        if split_host_port(addr).is_none() {
-            return Err(format!("invalid host:port in {s:?}"));
+        // a,b,c: several nodes for one chain hop
+        for addr in addr.split(',') {
+            if split_host_port(addr).is_none() {
+                return Err(format!("invalid host:port in {s:?}"));
+            }
+            n.addrs.push(match addr.starts_with(':') {
+                true => format!("0.0.0.0{addr}"),
+                false => addr.to_string(),
+            });
         }
-        n.addr = if addr.starts_with(':') {
-            format!("0.0.0.0{addr}")
-        } else {
-            addr.to_string()
-        };
+        n.addr = n.addrs[0].clone();
         n.target = target;
         Ok(n)
     }
@@ -160,6 +169,49 @@ impl Node {
         }
         found.map(|i| self.users[i].0.as_str())
     }
+}
+
+/// How a chain hop with several nodes picks one (gost's selector strategies).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub enum Strategy {
+    #[default]
+    Round,
+    Random,
+    Fifo,
+}
+
+impl Strategy {
+    fn parse(v: &str) -> Result<Strategy, String> {
+        match v {
+            "round" | "rr" => Ok(Strategy::Round),
+            "random" | "rand" => Ok(Strategy::Random),
+            "fifo" | "ha" => Ok(Strategy::Fifo),
+            _ => Err(format!("{v:?} is not round, random or fifo")),
+        }
+    }
+}
+
+fn positive(v: &str) -> Result<usize, String> {
+    v.parse()
+        .ok()
+        .filter(|&m| m > 0)
+        .ok_or("must be a positive number".into())
+}
+
+/// "30s", "500ms", "2m", "1h"; a bare number is seconds.
+pub fn parse_duration(v: &str) -> Result<Duration, String> {
+    let bad = || format!("bad duration {v:?} (use e.g. 30s, 500ms)");
+    let split = v.find(|c: char| !c.is_ascii_digit()).unwrap_or(v.len());
+    let (num, unit) = v.split_at(split);
+    let num: u64 = num.parse().map_err(|_| bad())?;
+    let secs = match unit {
+        "ms" => return Ok(Duration::from_millis(num)),
+        "" | "s" => 1,
+        "m" => 60,
+        "h" => 3600,
+        _ => return Err(bad()),
+    };
+    num.checked_mul(secs).map(Duration::from_secs).ok_or_else(bad)
 }
 
 fn parse_bool(v: &str) -> Result<bool, String> {

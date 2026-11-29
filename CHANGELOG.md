@@ -39,6 +39,14 @@ All notable changes to this project are documented here. The format follows
   `limiter.conn.out` (per connection); `climiter=` caps connections per listener.
 - Mutual TLS: `caFile=` on a TLS listener requires client certificates; `certFile=` and
   `keyFile=` on a TLS chain node present one.
+- Chain hops with several nodes (`-F 'socks5://a:1080,b:1080'`): `strategy=round|random|fifo`,
+  `maxFails=`, `failTimeout=`. A failed connection is retried through another node, and the
+  node to blame rests until `failTimeout` has passed.
+- `bypass=` on chain hops: matching targets go around that hop and the ones after it.
+- `-metrics [host]:port`: Prometheus metrics per listener (tunnels, live byte counts, handshake
+  errors, auth failures, refusals, drops) and per chain node (up, connections, failures).
+- A refusal by an upstream hop's policy (`403`, SOCKS5 `0x02`) is passed on to the client as
+  `403` / `0x02` instead of `502` / `0x05`.
 - Unit tests for parsing, auth, lockout, both protocols in each direction and TLS, plus
   tests that run the compiled binary.
 

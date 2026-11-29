@@ -15,6 +15,9 @@ Without Docker, pass the same flags to the binary: `ghost-proxy -L … -F …`.
 - [Control which destinations clients reach](#control-which-destinations-clients-reach)
 - [Limit bandwidth and connections](#limit-bandwidth-and-connections)
 - [Require client certificates (mutual TLS)](#require-client-certificates-mutual-tls)
+- [Fail over between servers](#fail-over-between-servers)
+- [Send some destinations around the chain](#send-some-destinations-around-the-chain)
+- [Monitor with Prometheus](#monitor-with-prometheus)
 - [Keep passwords out of docker-compose.yml](#keep-passwords-out-of-docker-composeyml)
 - [Build and run without Docker](#build-and-run-without-docker)
 - [Point applications at the proxy](#point-applications-at-the-proxy)
@@ -250,6 +253,52 @@ addition to the password. A stolen password alone is no longer enough.
    ghost-proxy -L 127.0.0.1:8080 -F 'https://alice:...@proxy.example.com:8443?certFile=client.pem&keyFile=client.key'
    curl --proxy-cert client.pem --proxy-key client.key -x https://alice:...@proxy.example.com:8443 https://example.com
    ```
+
+## Fail over between servers
+
+List several servers in one `-F` hop. With `strategy=fifo` the first one is used and the others
+are standbys. With the default `round`, connections are spread over all of them.
+
+```sh
+ghost-proxy -L 127.0.0.1:8080 \
+  -F 'socks5+tls://alice:...@vps1.example.com:443,vps2.example.com:443?strategy=fifo&failTimeout=1m'
+```
+
+If `vps1` stops answering, the connection that hit the failure is retried through `vps2`, and
+`vps1` is left alone for a minute (`failTimeout`). Use `maxFails=3` to tolerate a few failures in
+a row before taking a node out. All nodes of a hop share the credentials and TLS settings.
+
+## Send some destinations around the chain
+
+`bypass=` on a chain hop sends matching targets around that hop and every hop after it. This is
+the split routing of gost:
+
+```sh
+# the LAN and the company network directly, everything else through the VPS
+ghost-proxy -L 127.0.0.1:8080 -F 'https://alice:...@vps.example.com:8443?bypass=private,.corp.example.com'
+# the other way round: only these sites through the VPS
+ghost-proxy -L 127.0.0.1:8080 -F 'https://alice:...@vps.example.com:8443?bypass=~.netflix.com,.bbc.co.uk'
+```
+
+Rules match the name the client asked for (or its IP literal), not what it resolves to.
+
+## Monitor with Prometheus
+
+```sh
+ghost-proxy -L :8080 -F 'socks5://a:1080,b:1080' -metrics 127.0.0.1:9100
+curl -s http://127.0.0.1:9100/metrics | grep -v '^#'
+```
+
+```yaml
+# prometheus.yml
+scrape_configs:
+  - job_name: ghost-proxy
+    static_configs: [{ targets: ["proxy-host:9100"] }]
+```
+
+Useful alerts: `ghost_chain_node_up == 0` (a server is down),
+`rate(ghost_listener_auth_failures_total[5m]) > 1` (password guessing). The endpoint has no
+password, so keep it on `127.0.0.1` or a private network. See [Metrics](reference.md#metrics).
 
 ## Keep passwords out of docker-compose.yml
 

@@ -3,6 +3,7 @@
 
 mod client;
 mod limits;
+mod metrics;
 mod node;
 mod rules;
 mod server;
@@ -10,13 +11,16 @@ mod tls;
 
 pub use client::*;
 pub use limits::*;
+pub use metrics::*;
 pub use node::*;
 pub use rules::*;
 pub use server::*;
 
 use socket2::{SockRef, TcpKeepalive};
 use std::collections::HashMap;
+use std::hash::{BuildHasher, Hasher, RandomState};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use std::{env, io};
@@ -28,7 +32,7 @@ use tokio::sync::Semaphore;
 use tokio::time::timeout;
 
 const USAGE: &str = "\
-Usage: ghost-proxy -L <listen-node> [-L ...] [-F <chain-node> ...]
+Usage: ghost-proxy -L <listen-node> [-L ...] [-F <chain-node> ...] [-metrics [host]:port]
        ghost-proxy -h | --help | -V | --version
 
 Proxy listeners (auto/http/socks5/https) require credentials: put user:pass@ in
@@ -61,12 +65,21 @@ Chain nodes (-F), traversed in order:
   https://[user:pass@]host:port[?caFile=PEM]    TLS hop (also socks5+tls://); without
                                                 caFile the server must have a public CA cert;
                                                 certFile=&keyFile= add a client certificate
+  scheme://[user:pass@]host1:port,host2:port    one hop, several nodes: failover / balancing
+
+Chain node parameters:
+  strategy=round|random|fifo   which node of a hop to use (fifo: the first that works)
+  maxFails=N  failTimeout=30s  a node that failed N times in a row rests for failTimeout
+  bypass=RULES                 targets that go around this hop and the ones after it
+
+  -metrics [host]:port         Prometheus metrics at http://host:port/metrics
 
 Examples:
   GHOST_AUTH=alice:correct-horse-battery ghost-proxy -L :8080
   GHOST_AUTH=... ghost-proxy -L 'https://:8443?certFile=cert.pem&keyFile=key.pem'
   GHOST_AUTH=... ghost-proxy -L :8080 -F 'https://u:p@vps.example.com:8443?caFile=cert.pem'
   ghost-proxy -L 'http://:8080?authFile=/etc/ghost/users&bypass=private&limiter.conn.out=5MB'
+  ghost-proxy -L :8080 -F 'socks5+tls://u:p@vps1:443,vps2:443?strategy=fifo&bypass=*.lan'
   ghost-proxy -L tcp://:2222/192.168.1.10:22 -F socks5://jump:1080";
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -155,6 +168,7 @@ const PROXY_PARAMS: &[&str] = &[
     "limiter.conn.out",
     "climiter",
 ];
+const CHAIN_PARAMS: &[&str] = &["bypass", "strategy", "maxFails", "failTimeout"];
 const FORWARD_PARAMS: &[&str] = &[
     "admission",
     "limiter.in",
@@ -188,11 +202,16 @@ fn die(msg: &str) -> ! {
 #[tokio::main]
 async fn main() {
     let (mut listen, mut chain) = (Vec::new(), Vec::new());
+    let mut metrics_addr = None;
     let mut args = env::args().skip(1);
     while let Some(flag) = args.next() {
         let list = match flag.as_str() {
             "-L" => &mut listen,
             "-F" => &mut chain,
+            "-metrics" | "--metrics" => {
+                metrics_addr = Some(args.next().unwrap_or_else(|| die(&format!("{flag} needs a value"))));
+                continue;
+            }
             "-h" | "--help" => return println!("{USAGE}"),
             "-V" | "--version" => return println!("ghost-proxy {}", env!("CARGO_PKG_VERSION")),
             f => die(&format!("unknown flag {f}")),
@@ -208,6 +227,9 @@ async fn main() {
         None => die("GHOST_AUTH must be user:pass"),
     });
     for n in &mut listen {
+        if n.addrs.len() > 1 {
+            die("only -F chain nodes take several addresses (a:1,b:2)");
+        }
         let allowed = match (n.scheme.as_str(), n.tls) {
             ("auto", true) => die("auto mode cannot use TLS: use https:// or socks5+tls://"),
             ("auto" | "http" | "socks5", _) => {
@@ -248,13 +270,14 @@ async fn main() {
         if !["http", "socks5"].contains(&n.scheme.as_str()) {
             die(&format!("unsupported chain scheme {}", n.name()));
         }
-        check_params(n, &[], "chain nodes");
+        check_params(n, CHAIN_PARAMS, "chain nodes");
         if n.tls {
             tls::setup_client(n).unwrap_or_else(|e| die(&e));
         }
     }
 
-    let chain = Arc::new(chain);
+    let chain: Arc<Vec<Hop>> = Arc::new(chain.into_iter().map(Hop::new).collect());
+    let mut listeners = Vec::new();
     for mut node in listen {
         let l = TcpListener::bind(&node.addr)
             .await
@@ -264,7 +287,24 @@ async fn main() {
             node.addr = a.to_string();
         }
         eprintln!("listening {}://{}", node.name(), node.addr);
-        tokio::spawn(serve(l, Arc::new(node), chain.clone()));
+        let node = Arc::new(node);
+        listeners.push(node.clone());
+        tokio::spawn(serve(l, node, chain.clone()));
+    }
+    if let Some(addr) = metrics_addr {
+        let addr = if addr.starts_with(':') {
+            format!("0.0.0.0{addr}")
+        } else {
+            addr
+        };
+        let l = TcpListener::bind(&addr)
+            .await
+            .unwrap_or_else(|e| die(&format!("bind {addr}: {e}")));
+        eprintln!(
+            "metrics http://{}/metrics",
+            l.local_addr().map_or(addr, |a| a.to_string())
+        );
+        tokio::spawn(serve_metrics(l, Arc::new(listeners), chain));
     }
 
     // PID 1 in a container ignores SIGTERM unless handled.

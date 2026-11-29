@@ -238,6 +238,22 @@ fn parameters_are_checked_where_they_are_used() {
         Some(AUTH),
         "/nonexistent/rules.txt",
     );
+    fails_with(
+        &["-L", "http://:1?strategy=fifo"],
+        Some(AUTH),
+        "strategy= is not valid on http:// listeners",
+    );
+    fails_with(
+        &["-L", ":1", "-F", "http://h:1?climiter=1"],
+        Some(AUTH),
+        "climiter= is not valid on chain nodes",
+    );
+    fails_with(
+        &["-L", "http://:1,:2"],
+        Some(AUTH),
+        "only -F chain nodes take several addresses",
+    );
+    fails_with(&["-L", ":1", "-metrics"], Some(AUTH), "-metrics needs a value");
 }
 
 /// A file in the temp directory, removed on drop.
@@ -287,6 +303,40 @@ fn auth_file_users_are_validated() {
         None,
         "/nonexistent/users",
     );
+}
+
+#[test]
+fn metrics_endpoint_reports_listeners_and_chain_nodes() {
+    let (mut child, logs, addrs) = start(
+        &[
+            "-L",
+            "http://127.0.0.1:0",
+            "-F",
+            "socks5://127.0.0.1:1,127.0.0.1:2",
+            "-metrics",
+            "127.0.0.1:0",
+        ],
+        Some(AUTH),
+    );
+    let line = logs.recv_timeout(Duration::from_secs(10)).unwrap();
+    let addr = line
+        .strip_prefix("metrics http://")
+        .and_then(|l| l.strip_suffix("/metrics"));
+    let addr = addr.unwrap_or_else(|| panic!("{line}"));
+    let mut s = TcpStream::connect(addr).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    s.write_all(b"GET /metrics HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+    let mut out = String::new();
+    s.read_to_string(&mut out).unwrap();
+    assert!(out.starts_with("HTTP/1.1 200 OK"), "{out}");
+    for want in [
+        format!("ghost_listener_connections_total{{listener=\"http://{}\"}} 0", addrs[0]),
+        "ghost_chain_node_up{hop=\"1\",node=\"socks5://127.0.0.1:2\"} 1".to_string(),
+    ] {
+        assert!(out.lines().any(|l| l == want), "missing {want:?} in\n{out}");
+    }
+    child.kill().unwrap();
+    let _ = child.wait();
 }
 
 #[test]

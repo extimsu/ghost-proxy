@@ -1,0 +1,190 @@
+//! Prometheus metrics: `-metrics ADDR` serves them at http://ADDR/metrics.
+
+use crate::*;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::task::{Context, Poll};
+use tokio::io::ReadBuf;
+
+/// Counters for one listener or one chain node.
+#[derive(Debug, Default)]
+pub struct Stats {
+    pub conns: AtomicU64,   // listener: tunnels set up; chain node: connections through it
+    pub active: AtomicU64,  // listener: tunnels open now
+    pub errors: AtomicU64,  // listener: failed handshakes; chain node: failures blamed on it
+    pub dropped: AtomicU64, // listener: closed before the handshake (admission, lockout, limits)
+    pub auth_fails: AtomicU64,
+    pub denied: AtomicU64,
+    pub bytes_in: AtomicU64,  // from clients
+    pub bytes_out: AtomicU64, // to clients
+}
+
+impl Stats {
+    pub fn add(c: &AtomicU64, n: u64) {
+        c.fetch_add(n, Relaxed);
+    }
+}
+
+/// Holds one "tunnels open now" for as long as it lives.
+pub struct Active(Arc<Stats>);
+
+impl Active {
+    pub fn new(s: &Arc<Stats>) -> Active {
+        Stats::add(&s.active, 1);
+        Active(s.clone())
+    }
+}
+
+impl Drop for Active {
+    fn drop(&mut self) {
+        self.0.active.fetch_sub(1, Relaxed);
+    }
+}
+
+/// A client stream that counts its bytes as they flow, so long tunnels show up at once.
+pub struct Counted {
+    pub inner: Stream,
+    pub stats: Arc<Stats>,
+}
+
+impl AsyncRead for Counted {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        let r = Pin::new(&mut self.inner).poll_read(cx, buf);
+        Stats::add(&self.stats.bytes_in, (buf.filled().len() - before) as u64);
+        r
+    }
+}
+
+impl AsyncWrite for Counted {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, b: &[u8]) -> Poll<io::Result<usize>> {
+        let r = Pin::new(&mut self.inner).poll_write(cx, b);
+        if let Poll::Ready(Ok(n)) = r {
+            Stats::add(&self.stats.bytes_out, n as u64);
+        }
+        r
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+pub async fn serve_metrics(l: TcpListener, listeners: Arc<Vec<Arc<Node>>>, chain: Arc<Vec<Hop>>) {
+    loop {
+        let Ok((mut c, _)) = l.accept().await else {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            continue;
+        };
+        let (listeners, chain) = (listeners.clone(), chain.clone());
+        tokio::spawn(async move {
+            let mut head = [0u8; 1024];
+            let Ok(Ok(n)) = timeout(Duration::from_secs(5), c.read(&mut head)).await else {
+                return;
+            };
+            let resp = if head[..n].starts_with(b"GET /metrics ") || head[..n].starts_with(b"GET /metrics?") {
+                let body = render(&listeners, &chain);
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+            } else {
+                "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+            };
+            let _ = c.write_all(resp.as_bytes()).await;
+            let _ = c.shutdown().await;
+        });
+    }
+}
+
+fn label(v: &str) -> String {
+    v.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n")
+}
+
+pub fn render(listeners: &[Arc<Node>], chain: &[Hop]) -> String {
+    let mut out = format!(
+        "# HELP ghost_build_info Version of the running proxy.\n# TYPE ghost_build_info gauge\n\
+         ghost_build_info{{version=\"{}\"}} 1\n",
+        env!("CARGO_PKG_VERSION")
+    );
+    let get = |c: &AtomicU64| c.load(Relaxed);
+    type Field = fn(&Stats) -> &AtomicU64;
+    let families: [(&str, &str, &str, Field); 8] = [
+        ("connections_total", "counter", "Tunnels set up.", |s| &s.conns),
+        ("connections_active", "gauge", "Tunnels open now.", |s| &s.active),
+        (
+            "handshake_errors_total",
+            "counter",
+            "Connections whose handshake failed.",
+            |s| &s.errors,
+        ),
+        (
+            "dropped_total",
+            "counter",
+            "Connections closed before the handshake: admission, lockout or limits.",
+            |s| &s.dropped,
+        ),
+        (
+            "auth_failures_total",
+            "counter",
+            "Handshakes with wrong credentials.",
+            |s| &s.auth_fails,
+        ),
+        (
+            "denied_total",
+            "counter",
+            "Destinations refused by the destination policy.",
+            |s| &s.denied,
+        ),
+        ("received_bytes_total", "counter", "Bytes received from clients.", |s| {
+            &s.bytes_in
+        }),
+        ("sent_bytes_total", "counter", "Bytes sent to clients.", |s| {
+            &s.bytes_out
+        }),
+    ];
+    for (name, kind, help, field) in families {
+        out += &format!("# HELP ghost_listener_{name} {help}\n# TYPE ghost_listener_{name} {kind}\n");
+        for n in listeners {
+            let l = label(&format!("{}://{}", n.name(), n.addr));
+            out += &format!("ghost_listener_{name}{{listener=\"{l}\"}} {}\n", get(field(&n.stats)));
+        }
+    }
+    let nodes = || {
+        chain
+            .iter()
+            .enumerate()
+            .flat_map(|(h, hop)| hop.nodes.iter().enumerate().map(move |(i, n)| (h + 1, hop, i, n)))
+    };
+    out += "# HELP ghost_chain_node_up 1 if the node is used, 0 while it waits out failTimeout.\n\
+            # TYPE ghost_chain_node_up gauge\n";
+    for (h, hop, i, n) in nodes() {
+        let l = label(&format!("{}://{}", n.name(), n.addr));
+        out += &format!(
+            "ghost_chain_node_up{{hop=\"{h}\",node=\"{l}\"}} {}\n",
+            hop.available(i) as u8
+        );
+    }
+    for (name, help, field) in [
+        (
+            "connections_total",
+            "Connections set up through the node.",
+            (|s| &s.conns) as Field,
+        ),
+        ("failures_total", "Failed connections blamed on the node.", |s| {
+            &s.errors
+        }),
+    ] {
+        out += &format!("# HELP ghost_chain_node_{name} {help}\n# TYPE ghost_chain_node_{name} counter\n");
+        for (h, _, _, n) in nodes() {
+            let l = label(&format!("{}://{}", n.name(), n.addr));
+            out += &format!(
+                "ghost_chain_node_{name}{{hop=\"{h}\",node=\"{l}\"}} {}\n",
+                get(field(&n.stats))
+            );
+        }
+    }
+    out
+}
