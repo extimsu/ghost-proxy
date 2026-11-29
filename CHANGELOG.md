@@ -19,6 +19,8 @@ All notable changes to this project are documented here. The format follows
   link-local addresses and the cloud metadata service (`169.254.169.254`, `fd00:ec2::254`,
   `100.100.100.200`). Names are resolved and checked before dialling, so DNS rebinding cannot get
   around it. Add `allowLocal=true` to a listener to restore the old behaviour.
+- The brute-force lockout also applies to new streams inside an open `mws` / `mwss` session, so a
+  locked-out client cannot keep guessing over a session it opened earlier.
 
 ### Changed
 
@@ -30,6 +32,8 @@ All notable changes to this project are documented here. The format follows
 - SOCKS5 BIND and UDP ASSOCIATE without `bind=true` / `udp=true` are answered `0x02` (not
   allowed) instead of `0x07`.
 - A `-F` node without a scheme speaks HTTP, as in gost, instead of being an error.
+- A proxy listener closes a connection that ends before sending a byte (a TCP health check from
+  a kubelet or a load balancer) silently: no log line, not counted as a handshake error.
 
 ### Added
 
@@ -59,6 +63,12 @@ All notable changes to this project are documented here. The format follows
 - WebSocket transports `ws`, `wss`, and `mws` / `mwss` (smux v1 multiplexing) for listeners and
   chain nodes, with `path=` and `host=`. Any proxy protocol runs over them (`socks5+wss://`), and
   they interoperate with gost.
+- A Helm chart (`oci://ghcr.io/extimsu/charts/ghost-proxy`, also attached to each release):
+  generated or existing credentials, user files, rule files, TLS from a Secret or cert-manager,
+  chain hops from Secrets, Service / LoadBalancer / Ingress, ServiceMonitor and alert rules,
+  NetworkPolicy, PodDisruptionBudget and `helm test`. CI installs it on kind.
+- Documentation split into tutorials, how-to guides, reference and explanation under `docs/`,
+  including Kubernetes deployment.
 - Unit tests for parsing, auth, lockout, both protocols in each direction and TLS, plus
   tests that run the compiled binary.
 

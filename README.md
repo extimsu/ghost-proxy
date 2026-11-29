@@ -26,6 +26,8 @@ A small, fast HTTP and SOCKS5 proxy, TLS proxy and TCP tunnel written in Rust. I
 - **Robust:** TCP keepalive drops dead peers, connection caps per server and per client IP
 - **Container-ready:** a static binary of about 2 MB on an empty `scratch` image, running as non-root
   with a read-only filesystem
+- **Kubernetes:** a Helm chart with generated credentials, cert-manager TLS, Prometheus Operator
+  monitors and alerts, network policies and `helm test`
 
 ## Install
 
@@ -33,7 +35,7 @@ A small, fast HTTP and SOCKS5 proxy, TLS proxy and TCP tunnel written in Rust. I
 [Releases](https://github.com/extimsu/ghost-proxy/releases/latest):
 
 ```sh
-v=v0.1.0 t=x86_64-unknown-linux-musl   # or aarch64-unknown-linux-musl, aarch64-apple-darwin, x86_64-apple-darwin
+v=v0.2.0 t=x86_64-unknown-linux-musl   # or aarch64-unknown-linux-musl, aarch64-apple-darwin, x86_64-apple-darwin
 curl -LO "https://github.com/extimsu/ghost-proxy/releases/download/$v/ghost-proxy-$v-$t.tar.gz"
 gh attestation verify "ghost-proxy-$v-$t.tar.gz" -R extimsu/ghost-proxy   # optional: check build provenance
 tar xzf "ghost-proxy-$v-$t.tar.gz" && "./ghost-proxy-$v-$t/ghost-proxy" --version
@@ -46,6 +48,14 @@ Checksums for every archive are in `SHA256SUMS` on the release page.
 ```sh
 docker run --rm -e GHOST_AUTH="me:$(openssl rand -hex 16)" -p 127.0.0.1:8080:8080 ghcr.io/extimsu/ghost-proxy
 ```
+
+**Kubernetes** (Helm 3.8+):
+
+```sh
+helm install gp oci://ghcr.io/extimsu/charts/ghost-proxy --version 0.2.0 -n proxy --create-namespace --wait
+```
+
+See [Deploy on Kubernetes with Helm](docs/tutorials/kubernetes.md).
 
 **From source:** `cargo install --locked --git https://github.com/extimsu/ghost-proxy` (Rust 1.85+).
 
@@ -60,17 +70,18 @@ curl -x "socks5h://$GHOST_AUTH@127.0.0.1:1080" https://example.com     # SOCKS5 
 ```
 
 By default both ports listen on `127.0.0.1` only. Read
-[Expose the proxy safely](docs/how-to.md#expose-the-proxy-safely) before you open them to a
-network.
+[How to secure a proxy](docs/how-to/security.md) before you open them to a network.
 
 ## Documentation
 
+The full documentation starts at [docs/README.md](docs/README.md).
+
 | If you want to… | Read |
 |---|---|
-| Get it running for the first time | [Tutorial: your first proxy](docs/tutorial.md) |
-| Solve a specific task (auth, chaining, port forwarding…) | [How-to guides](docs/how-to.md) |
-| Look up a flag, URL format, timeout or error code | [Reference](docs/reference.md) |
-| Understand how it works and how it differs from gost | [Explanation](docs/explanation.md) |
+| Get it running for the first time | [Tutorials](docs/tutorials/README.md): [your first proxy](docs/tutorials/first-proxy.md), [an encrypted chain](docs/tutorials/encrypted-chain.md), [remote forwarding](docs/tutorials/remote-forwarding.md), [sharing a proxy](docs/tutorials/share-a-proxy.md), [Kubernetes](docs/tutorials/kubernetes.md) |
+| Solve a specific task (TLS, users, chains, forwarding, WebSocket, Kubernetes…) | [How-to guides](docs/how-to/README.md) |
+| Look up a flag, parameter, metric, log line or error | [Reference](docs/reference/README.md) |
+| Understand how it works and how it differs from gost | [Explanation](docs/explanation/README.md) |
 
 ## Development
 
@@ -86,7 +97,7 @@ GHOST_AUTH=me:a-long-password ./target/release/ghost-proxy -L :8080
 
 Ghost-Proxy covers the commonly used part of gost. Transports other than TLS and WebSocket
 (QUIC, KCP, SSH, HTTP/2), UDP through a chain, YAML config files and the web API are **not** implemented.
-See [Unsupported gost features](docs/reference.md#unsupported-gost-features).
+See [gost compatibility](docs/reference/gost-compatibility.md).
 
 Changes are listed in [CHANGELOG.md](CHANGELOG.md). To report a vulnerability, see
 [SECURITY.md](SECURITY.md).
@@ -94,10 +105,12 @@ Changes are listed in [CHANGELOG.md](CHANGELOG.md). To report a vulnerability, s
 ## Releasing
 
 1. Move the `Unreleased` notes in `CHANGELOG.md` under a new `## [x.y.z] - date` heading and set
-   `version = "x.y.z"` in `Cargo.toml` (run `cargo check` to update `Cargo.lock`).
+   `version = "x.y.z"` in `Cargo.toml` (run `cargo check` to update `Cargo.lock`), and
+   `version: x.y.z` / `appVersion: "x.y.z"` in `charts/ghost-proxy/Chart.yaml`.
 2. Commit, then `git tag -a vx.y.z -m vx.y.z && git push origin main vx.y.z`.
 3. The [Release workflow](.github/workflows/release.yml) builds the binaries, publishes the
-   GitHub release with notes from the changelog, and pushes `ghcr.io/extimsu/ghost-proxy:x.y.z`.
+   GitHub release with notes from the changelog, pushes `ghcr.io/extimsu/ghost-proxy:x.y.z`, and
+   pushes the chart to `oci://ghcr.io/extimsu/charts/ghost-proxy` and attaches it to the release.
 
 ## License
 

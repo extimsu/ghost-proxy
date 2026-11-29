@@ -17,4 +17,4 @@ released, the advisory is published with credit, unless you ask to stay anonymou
 ## Scope
 
 The threat model, including what Ghost-Proxy deliberately does **not** protect against, is in
-[docs/explanation.md](docs/explanation.md#security-model).
+[docs/explanation/security-model.md](docs/explanation/security-model.md).
