@@ -1,0 +1,12 @@
+[package]
+name = "ghost-proxy"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "net", "io-util", "macros", "time", "signal"] }
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

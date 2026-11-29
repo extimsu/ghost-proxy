@@ -1,0 +1,14 @@
+services:
+  ghost-proxy:
+    build: .
+    image: ghost-proxy:latest
+    restart: unless-stopped
+    # Same flags as upstream go-gost. Add user:pass@ before exposing beyond localhost,
+    # e.g. "http://${GHOST_USER}:${GHOST_PASS}@:8080".
+    command: ["-L", "http://:8080", "-L", "socks5://:1080"]
+    ports:
+      - "127.0.0.1:8080:8080"
+      - "127.0.0.1:1080:1080"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
