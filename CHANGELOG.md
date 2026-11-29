@@ -6,6 +6,17 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- Log lines go to stderr in a single write. `eprintln!` wrote each piece of a line separately
+  under the stderr lock that all threads share, and at a few thousand tunnels a second that lock
+  was the limit: new tunnels per second on 4 cores went from about 9,700 to 31,000.
+
+### Added
+
+- `bench/`: a reproducible load test (connection rate, request/response, bulk throughput,
+  idle memory) against go-gost, for plain HTTP/SOCKS5 and tls/wss/mwss chains.
+
 ## [0.2.0] - 2026-11-29
 
 ### Fixed

@@ -91,6 +91,7 @@ cargo test                 # add --no-default-features to test the build without
 cargo build --release      # binary at target/release/ghost-proxy
 cargo build --release --no-default-features   # same, without TLS: ~0.6 MB instead of ~1.8 MB
 GHOST_AUTH=me:a-long-password ./target/release/ghost-proxy -L :8080
+bench/run.sh               # load tests against gost, in Docker; results in bench/README.md
 ```
 
 ## Status
