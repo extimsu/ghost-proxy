@@ -35,11 +35,11 @@ pub async fn udp_serve(sock: UdpSocket, node: Arc<Node>) {
                     Ok(c) => Arc::new(c),
                     Err((target, e)) => {
                         Stats::add(&node.stats.errors, 1);
-                        eprintln!("{from}: udp {target}: {e}");
+                        log!("{from}: udp {target}: {e}");
                         continue;
                     }
                 };
-                eprintln!(
+                log!(
                     "{from} -> udp://{} -> {}",
                     node.addr,
                     c.up.peer_addr().map_or(String::new(), |a| a.to_string())
@@ -139,7 +139,7 @@ async fn rtcp_waiter(node: Arc<Node>, chain: Arc<Vec<Hop>>, announced: Arc<std::
             let (mut s, bound) = dial_bind(&chain, &node.addr).await?;
             if !announced.swap(true, Relaxed) {
                 let last = &chain[chain.len() - 1].nodes[0];
-                eprintln!(
+                log!(
                     "listening rtcp://{bound} (on {}) -> {}",
                     last.addr,
                     node.target.as_deref().unwrap_or("")
@@ -156,7 +156,7 @@ async fn rtcp_waiter(node: Arc<Node>, chain: Arc<Vec<Hop>>, announced: Arc<std::
             }
             Err(e) => {
                 Stats::add(&node.stats.errors, 1);
-                eprintln!("rtcp {}: {e}; retrying in {}s", node.addr, backoff.as_secs());
+                log!("rtcp {}: {e}; retrying in {}s", node.addr, backoff.as_secs());
                 announced.store(false, Relaxed);
                 tokio::time::sleep(backoff).await;
                 backoff = (backoff * 2).min(Duration::from_secs(30));
@@ -171,10 +171,10 @@ async fn rtcp_forward(s: Stream, from: String, node: Arc<Node>) {
         Ok(u) => u,
         Err(e) => {
             Stats::add(&node.stats.errors, 1);
-            return eprintln!("{from}: rtcp -> {target}: {e}");
+            return log!("{from}: rtcp -> {target}: {e}");
         }
     };
-    eprintln!("{from} -> rtcp://{} -> {target}", node.addr);
+    log!("{from} -> rtcp://{} -> {target}", node.addr);
     Stats::add(&node.stats.conns, 1);
     let _active = Active::new(&node.stats);
     let s = Box::new(Counted {

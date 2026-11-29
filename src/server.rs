@@ -24,7 +24,7 @@ pub async fn serve(listener: TcpListener, node: Arc<Node>, chain: Arc<Vec<Hop>>)
         let (client, peer) = match listener.accept().await {
             Ok(c) => c,
             Err(e) => {
-                eprintln!("accept {}: {e}", node.addr);
+                log!("accept {}: {e}", node.addr);
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 continue;
             }
@@ -118,7 +118,7 @@ fn failed(node: &Node, peer: SocketAddr, e: io::Error) {
     if is_denied(&e) {
         Stats::add(&node.stats.denied, 1);
     }
-    eprintln!("{peer}: {e}")
+    log!("{peer}: {e}")
 }
 
 /// One proxy connection: the protocol handshake, then the relay.
@@ -139,7 +139,7 @@ async fn session(
         Err(_) => return failed(node, peer, err("handshake timed out")),
     };
     let user = s.user.as_deref().map(|u| format!(" {u}")).unwrap_or_default();
-    eprintln!("{peer}{user} -> {}://{} -> {}", node.name(), node.addr, s.target);
+    log!("{peer}{user} -> {}://{} -> {}", node.name(), node.addr, s.target);
     let mut client = s.client;
     let upstream: Stream = match s.upstream {
         Upstream::Tcp(u) => u,
@@ -150,10 +150,10 @@ async fn session(
         }
         Upstream::Bind(w) => match w.wait(&mut client).await {
             Ok((u, from)) => {
-                eprintln!("{from} -> {} -> {peer}{user}", s.target);
+                log!("{from} -> {} -> {peer}{user}", s.target);
                 Box::new(u)
             }
-            Err(e) => return eprintln!("{peer}: {}: {e}", s.target),
+            Err(e) => return log!("{peer}: {}: {e}", s.target),
         },
     };
     Stats::add(&node.stats.conns, 1);

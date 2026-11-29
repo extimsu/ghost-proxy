@@ -1,6 +1,18 @@
 //! Ghost-Proxy: a Rust port of the core of go-gost/gost.
 //! HTTP / SOCKS5 / auto proxy, TLS, TCP port forwarding, multi-hop proxy chains.
 
+/// A log line on stderr in one write. Stderr is unbuffered and `eprintln!` writes every piece of
+/// the line separately, under a lock all threads share: at a few thousand tunnels a second that
+/// lock, not the proxying, was the limit.
+macro_rules! log {
+    ($($t:tt)*) => {{
+        use std::io::Write as _;
+        let mut line = format!($($t)*);
+        line.push('\n');
+        let _ = std::io::stderr().lock().write_all(line.as_bytes()); // whole lines, even if split
+    }};
+}
+
 mod client;
 mod forward;
 mod limits;
@@ -356,7 +368,7 @@ async fn main() {
             if let Ok(a) = l.local_addr() {
                 node.addr = a.to_string();
             }
-            eprintln!("listening udp://{}", node.addr);
+            log!("listening udp://{}", node.addr);
             let node = Arc::new(node);
             listeners.push(node.clone());
             tokio::spawn(udp_serve(l, node));
@@ -369,7 +381,7 @@ async fn main() {
         if let Ok(a) = l.local_addr() {
             node.addr = a.to_string();
         }
-        eprintln!("listening {}://{}", node.name(), node.addr);
+        log!("listening {}://{}", node.name(), node.addr);
         let node = Arc::new(node);
         listeners.push(node.clone());
         tokio::spawn(serve(l, node, chain.clone()));
@@ -383,7 +395,7 @@ async fn main() {
         let l = TcpListener::bind(&addr)
             .await
             .unwrap_or_else(|e| die(&format!("bind {addr}: {e}")));
-        eprintln!(
+        log!(
             "metrics http://{}/metrics",
             l.local_addr().map_or(addr, |a| a.to_string())
         );
