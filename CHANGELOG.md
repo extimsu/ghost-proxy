@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-11-29
+
 ### Fixed
 
 - A request header line ending in a bare CR just before the CRLF (`X: a\r\r\n`) is now
@@ -101,5 +103,6 @@ First release.
 - TCP keepalive (plus `TCP_USER_TIMEOUT` on Linux) closes connections to vanished peers.
 - The container runs as `nobody` on a read-only root filesystem with all capabilities dropped.
 
-[Unreleased]: https://github.com/extimsu/ghost-proxy/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/extimsu/ghost-proxy/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/extimsu/ghost-proxy/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/extimsu/ghost-proxy/releases/tag/v0.1.0
