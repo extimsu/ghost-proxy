@@ -2,6 +2,7 @@
 //! HTTP / SOCKS5 / auto proxy, TLS, TCP port forwarding, multi-hop proxy chains.
 
 mod client;
+mod forward;
 mod limits;
 mod metrics;
 mod node;
@@ -10,6 +11,7 @@ mod server;
 mod tls;
 
 pub use client::*;
+pub use forward::*;
 pub use limits::*;
 pub use metrics::*;
 pub use node::*;
@@ -27,7 +29,7 @@ use std::{env, io};
 use tokio::io::{
     AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, copy_bidirectional_with_sizes,
 };
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::Semaphore;
 use tokio::time::timeout;
 
@@ -42,10 +44,17 @@ user:pass@: not visible in `ps`). Passwords must be at least 12 characters.
 Listen nodes (-L):
   [auto://][user:pass@][host]:port              HTTP + SOCKS5 on one port (auto-detected)
   http://[user:pass@][host]:port                HTTP proxy (CONNECT + plain HTTP)
-  socks5://[user:pass@][host]:port              SOCKS5 proxy (CONNECT)
+  socks5://[user:pass@][host]:port              SOCKS5 proxy (CONNECT; UDP with udp=true,
+                                                BIND / rtcp:// servers with bind=true)
   https://[user:pass@][host]:port?certFile=PEM&keyFile=PEM
                                                 HTTP proxy over TLS 1.3 (also socks5+tls://)
-  tcp://[host]:port/target-host:port            TCP port forwarding
+  tcp://[host]:port/target-host:port            TCP port forwarding; several targets
+                                                (a:1,b:1) fail over / balance (strategy=)
+  udp://[host]:port/target-host:port[?ttl=60s]  UDP port forwarding (no -F)
+  rtcp://[host]:port/target-host:port           remote forwarding: the last -F hop (socks5,
+                                                bind=true) listens on port, connections come
+                                                back here and go to target
+  tcp://:8000-8010/host:9000-9010               a port range (up to 1024) maps port by port
 
 Listener parameters (?k=v&...):
   authFile=FILE            more users, one \"user password\" per line
@@ -80,7 +89,8 @@ Examples:
   GHOST_AUTH=... ghost-proxy -L :8080 -F 'https://u:p@vps.example.com:8443?caFile=cert.pem'
   ghost-proxy -L 'http://:8080?authFile=/etc/ghost/users&bypass=private&limiter.conn.out=5MB'
   ghost-proxy -L :8080 -F 'socks5+tls://u:p@vps1:443,vps2:443?strategy=fifo&bypass=*.lan'
-  ghost-proxy -L tcp://:2222/192.168.1.10:22 -F socks5://jump:1080";
+  ghost-proxy -L tcp://:2222/192.168.1.10:22 -F socks5://jump:1080
+  ghost-proxy -L rtcp://:8022/127.0.0.1:22 -F socks5://u:p@vps:1080   # vps:8022 -> my ssh";
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
@@ -169,7 +179,12 @@ const PROXY_PARAMS: &[&str] = &[
     "climiter",
 ];
 const CHAIN_PARAMS: &[&str] = &["bypass", "strategy", "maxFails", "failTimeout"];
+const SOCKS_PARAMS: &[&str] = &["udp", "bind"];
+const UDP_PARAMS: &[&str] = &["admission", "ttl", "strategy", "maxFails", "failTimeout"];
 const FORWARD_PARAMS: &[&str] = &[
+    "strategy",
+    "maxFails",
+    "failTimeout",
     "admission",
     "limiter.in",
     "limiter.out",
@@ -226,11 +241,17 @@ async fn main() {
         Some((u, p)) => (u.to_string(), p.to_string()),
         None => die("GHOST_AUTH must be user:pass"),
     });
-    for n in &mut listen {
+    let mut expanded = Vec::new();
+    for n in listen {
         if n.addrs.len() > 1 {
             die("only -F chain nodes take several addresses (a:1,b:2)");
         }
-        let allowed = match (n.scheme.as_str(), n.tls) {
+        expanded.extend(n.expand().unwrap_or_else(|e| die(&e)));
+    }
+    let mut listen = expanded;
+    let targets_ok = |n: &Node| !n.targets.is_empty() && n.targets.iter().all(|t| split_host_port(t).is_some());
+    for n in &mut listen {
+        let mut allowed: Vec<&str> = match (n.scheme.as_str(), n.tls) {
             ("auto", true) => die("auto mode cannot use TLS: use https:// or socks5+tls://"),
             ("auto" | "http" | "socks5", _) => {
                 if n.users.is_empty() {
@@ -255,18 +276,33 @@ async fn main() {
                         die(&format!("user {u:?} is listed twice"));
                     }
                 }
-                PROXY_PARAMS
+                PROXY_PARAMS.to_vec()
             }
-            ("tcp", false) if n.target.as_deref().and_then(split_host_port).is_some() => FORWARD_PARAMS,
-            ("tcp", false) => die("tcp:// listener needs a /host:port target"),
+            ("tcp", false) if targets_ok(n) => FORWARD_PARAMS.to_vec(),
+            ("udp", false) if targets_ok(n) => UDP_PARAMS.to_vec(),
+            ("rtcp", false) if targets_ok(n) && n.targets.len() == 1 => vec![],
+            ("tcp" | "udp" | "rtcp", false) => die(&format!("{}:// listener needs a /host:port target", n.name())),
             _ => die(&format!("unsupported listener scheme {}", n.name())),
         };
-        check_params(n, allowed, &format!("{}:// listeners", n.name()));
+        if n.scheme == "auto" || n.scheme == "socks5" {
+            allowed.extend(SOCKS_PARAMS);
+        }
+        check_params(n, &allowed, &format!("{}:// listeners", n.name()));
+        // UDP is relayed directly; gost's UDP over a TCP chain is not implemented
+        if !chain.is_empty() && (n.scheme == "udp" || n.udp) {
+            die("udp:// and udp=true relay directly and cannot be used with -F");
+        }
+        if n.scheme == "rtcp" && chain.last().is_none_or(|h: &Node| h.scheme != "socks5") {
+            die("rtcp:// needs a -F chain whose last hop is socks5:// (with bind=true on that server)");
+        }
         if n.tls {
             tls::setup_server(n).unwrap_or_else(|e| die(&e));
         }
     }
     for n in &mut chain {
+        if n.ports.is_some() || n.target.is_some() {
+            die("chain nodes take no port range or /target");
+        }
         if !["http", "socks5"].contains(&n.scheme.as_str()) {
             die(&format!("unsupported chain scheme {}", n.name()));
         }
@@ -279,6 +315,25 @@ async fn main() {
     let chain: Arc<Vec<Hop>> = Arc::new(chain.into_iter().map(Hop::new).collect());
     let mut listeners = Vec::new();
     for mut node in listen {
+        if node.scheme == "rtcp" {
+            let node = Arc::new(node);
+            listeners.push(node.clone());
+            tokio::spawn(rtcp_serve(node, chain.clone()));
+            continue;
+        }
+        if node.scheme == "udp" {
+            let l = UdpSocket::bind(&node.addr)
+                .await
+                .unwrap_or_else(|e| die(&format!("bind {}: {e}", node.addr)));
+            if let Ok(a) = l.local_addr() {
+                node.addr = a.to_string();
+            }
+            eprintln!("listening udp://{}", node.addr);
+            let node = Arc::new(node);
+            listeners.push(node.clone());
+            tokio::spawn(udp_serve(l, node));
+            continue;
+        }
         let l = TcpListener::bind(&node.addr)
             .await
             .unwrap_or_else(|e| die(&format!("bind {}: {e}", node.addr)));

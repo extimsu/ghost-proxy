@@ -851,9 +851,12 @@ async fn http_serve_connect_tunnels_including_early_bytes() {
     let (res, mut client) = http_req(&node("http://u:password-123@:0"), req.as_bytes()).await;
     let Session {
         client: mut c,
-        upstream: mut u,
+        upstream: Upstream::Tcp(mut u),
         ..
-    } = res.unwrap();
+    } = res.unwrap()
+    else {
+        panic!()
+    };
     tokio::spawn(async move { copy_bidirectional_with_sizes(&mut c, &mut u, COPY_BUF, COPY_BUF).await });
     assert_eq!(
         read_head(&mut client).await,
@@ -934,7 +937,16 @@ async fn http_serve_plain_http_without_path_requests_root() {
 async fn socks_req(n: &Node, input: &[u8]) -> (io::Result<Session>, DuplexStream) {
     let (mut client, server) = duplex(1 << 16);
     client.write_all(input).await.unwrap();
-    (within(socks5_serve(Box::new(server), n, &[])).await, client)
+    (
+        within(socks5_serve(
+            Box::new(server),
+            n,
+            &[],
+            (ip("127.0.0.1"), ip("127.0.0.1")),
+        ))
+        .await,
+        client,
+    )
 }
 
 async fn read_n(c: &mut DuplexStream, n: usize) -> Vec<u8> {
@@ -989,14 +1001,20 @@ async fn socks5_serve_wrong_credentials_are_a_failed_attempt() {
 }
 
 #[tokio::test]
-async fn socks5_serve_unsupported_commands_reply_7() {
-    for cmd in [2u8, 3] {
+async fn socks5_serve_bind_and_udp_need_enabling_and_other_commands_reply_7() {
+    for (cmd, code, msg) in [
+        (2u8, 2, "bind=true"),
+        (3, 2, "udp=true"),
+        (9, 7, "unsupported command 9"),
+    ] {
         let mut input = vec![5, 1, 2];
         input.extend(userpass("u", "password-123"));
         input.extend([5, cmd, 0, 1, 127, 0, 0, 1, 0, 80]);
         let (res, mut c) = socks_req(&node("socks5://u:password-123@:0"), &input).await;
-        assert!(res.err().unwrap().to_string().contains("unsupported command"));
-        assert_eq!(read_n(&mut c, 14).await, [5, 2, 1, 0, 5, 7, 0, 1, 0, 0, 0, 0, 0, 0]);
+        let e = res.err().unwrap();
+        assert!(e.to_string().contains(msg), "{e}");
+        assert_eq!(is_denied(&e), code == 2);
+        assert_eq!(read_n(&mut c, 14).await, [5, 2, 1, 0, 5, code, 0, 1, 0, 0, 0, 0, 0, 0]);
     }
 }
 
@@ -1012,10 +1030,13 @@ async fn socks5_serve_connect_success_and_tunnel() {
     let (res, mut c) = socks_req(&node("socks5://u:password-123@:0"), &input).await;
     let Session {
         client: mut s,
-        upstream: mut u,
+        upstream: Upstream::Tcp(mut u),
         target,
         ..
-    } = res.unwrap();
+    } = res.unwrap()
+    else {
+        panic!()
+    };
     assert_eq!(target, echo);
     tokio::spawn(async move { copy_bidirectional_with_sizes(&mut s, &mut u, COPY_BUF, COPY_BUF).await });
     assert_eq!(read_n(&mut c, 14).await, [5, 2, 1, 0, 5, 0, 0, 1, 0, 0, 0, 0, 0, 0]);
@@ -2058,6 +2079,438 @@ async fn metrics_endpoint_serves_metrics_and_404_elsewhere() {
     for other in ["/", "/metricsx", "/other"] {
         assert!(get(other).await.starts_with("HTTP/1.1 404 Not Found"), "{other}");
     }
+}
+
+// ---------- port ranges, several targets, UDP, BIND / rtcp ----------
+
+#[test]
+fn parse_port_ranges_and_target_lists() {
+    let n = node("tcp://:8000-8002/10.0.0.1:9000-9002?climiter=5");
+    assert_eq!((n.ports, n.target_ports), (Some((8000, 8002)), Some((9000, 9002))));
+    let ns = n.expand().unwrap();
+    let pairs: Vec<_> = ns
+        .iter()
+        .map(|n| (n.addr.as_str(), n.target.as_deref().unwrap()))
+        .collect();
+    assert_eq!(
+        pairs,
+        [
+            ("0.0.0.0:8000", "10.0.0.1:9000"),
+            ("0.0.0.0:8001", "10.0.0.1:9001"),
+            ("0.0.0.0:8002", "10.0.0.1:9002")
+        ]
+    );
+    assert!(
+        Arc::ptr_eq(
+            ns[0].limits.conns.as_ref().unwrap(),
+            ns[2].limits.conns.as_ref().unwrap()
+        ),
+        "limits are shared"
+    );
+    assert!(!Arc::ptr_eq(&ns[0].stats, &ns[1].stats), "counters are per port");
+    assert!(
+        ns.iter()
+            .all(|n| n.ports.is_none() && n.target_ports.is_none() && n.addrs == [n.addr.clone()])
+    );
+    // one target for every port of the range
+    let ns = node("http://127.0.0.1:7000-7001").expand().unwrap();
+    assert_eq!(
+        ns.iter().map(|n| n.addr.as_str()).collect::<Vec<_>>(),
+        ["127.0.0.1:7000", "127.0.0.1:7001"]
+    );
+    let ns = node("tcp://:1-2/h:22").expand().unwrap();
+    assert!(ns.iter().all(|n| n.target.as_deref() == Some("h:22")));
+    assert_eq!(node("tcp://:1/h:22").expand().unwrap().len(), 1);
+    let ns = node("tcp://:1-2/a:1,b:1").expand().unwrap();
+    assert!(
+        ns.iter().all(|n| n.targets == ["a:1", "b:1"]),
+        "every port fails over between the targets"
+    );
+
+    let n = node("tcp://:2222/a:22,b:22,[::1]:22?strategy=fifo");
+    assert_eq!(n.targets, ["a:22", "b:22", "[::1]:22"]);
+    assert_eq!(n.target.as_deref(), Some("a:22"));
+    let n = node("udp://:53/1.1.1.1:53?ttl=5s");
+    assert_eq!((n.scheme.as_str(), n.ttl), ("udp", Duration::from_secs(5)));
+    assert_eq!(node("udp://:53/h:53").ttl, Duration::from_secs(60));
+    let n = node("socks5://u:p@:1080?udp=true&bind=1");
+    assert!(n.udp && n.bind);
+
+    for (bad, msg) in [
+        ("tcp://:1-2,:5/a:1", "port range cannot be combined"),
+        ("tcp://:1-2/a:1-2,b:1", "port range cannot be combined"),
+        ("tcp://:1/a:1-3", "needs a listen port range"),
+        ("tcp://:1-2/a:1-3", "differ in size"),
+        ("tcp://:1-1025/a:1", "larger than 1024"),
+    ] {
+        let e = Node::parse(bad).and_then(Node::expand).unwrap_err();
+        assert!(e.contains(msg), "{bad}: {e}");
+    }
+    assert_eq!(node("tcp://:1-1024/a:1").expand().unwrap().len(), 1024);
+    assert!(
+        Node::parse("tcp://:5-3/a:1").is_err(),
+        "a backwards range is not a port"
+    );
+}
+
+#[tokio::test]
+async fn tcp_forward_fails_over_between_targets() {
+    let _l = LOOPBACK.read().await;
+    let (dead, echo) = (closed_port().await, echo_server().await);
+    let addr = spawn(&format!("tcp://:0/{dead},{echo}?strategy=fifo"), &[]).await;
+    for _ in 0..2 {
+        let mut s = TcpStream::connect(&addr).await.unwrap();
+        echo_roundtrip(&mut s, b"second target").await;
+    }
+    let addr = spawn(&format!("tcp://:0/{dead},{dead}"), &[]).await;
+    let mut s = TcpStream::connect(&addr).await.unwrap();
+    let mut b = [0u8; 1];
+    assert_eq!(within(s.read(&mut b)).await.unwrap(), 0, "no target: closed");
+    // a target the chain refuses by policy is not the target's fault and is not retried
+    let strict = spawn("http://u:password-123@:0?bypass=127.0.0.1", &[]).await;
+    let (addr, n, chain) = spawn_full(
+        &format!("tcp://:0/{echo},{echo}?strategy=fifo"),
+        &[format!("http://u:password-123@{strict}")],
+    )
+    .await;
+    let mut s = TcpStream::connect(&addr).await.unwrap();
+    assert_eq!(within(s.read(&mut b)).await.unwrap(), 0);
+    let mut ok = false;
+    for _ in 0..100 {
+        ok = n.stats.denied.load(Relaxed) == 1;
+        if ok {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(ok);
+    assert!(n.target_sel.as_ref().unwrap().available(0));
+    assert_eq!(chain[0].nodes[0].stats.conns.load(Relaxed), 0);
+}
+
+#[test]
+fn tcp_forward_target_selection_remembers_failures() {
+    let n = node("tcp://:1/a:1,b:1?strategy=fifo");
+    let sel = n.target_sel.as_ref().unwrap();
+    sel.failed(0);
+    assert_eq!(sel.pick(), 1);
+    let ns = node("tcp://:1-2/a:1-2").expand().unwrap();
+    ns[0].target_sel.as_ref().unwrap().failed(0);
+    assert!(
+        ns[1].target_sel.as_ref().unwrap().available(0),
+        "each port has its own target state"
+    );
+}
+
+async fn udp_echo() -> SocketAddr {
+    let s = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let a = s.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut b = [0u8; 2048];
+        while let Ok((n, from)) = s.recv_from(&mut b).await {
+            let _ = s.send_to(&b[..n], from).await;
+        }
+    });
+    a
+}
+
+/// SOCKS5 greeting + auth + one request; returns the control connection and the reply address.
+async fn socks5_cmd(addr: &str, cmd: u8, target: &str) -> (TcpStream, io::Result<String>) {
+    let mut s = TcpStream::connect(addr).await.unwrap();
+    let mut m = vec![5, 1, 2];
+    m.extend(userpass("u", "password-123"));
+    m.extend([5, cmd, 0]);
+    encode_addr(&mut m, target).unwrap();
+    s.write_all(&m).await.unwrap();
+    let mut r = [0u8; 4];
+    within(s.read_exact(&mut r)).await.unwrap();
+    assert_eq!(r, [5, 2, 1, 0]);
+    let res = within(socks5_reply(&mut s, "test")).await;
+    (s, res)
+}
+
+fn udp_packet(target: &str, data: &[u8]) -> Vec<u8> {
+    let mut p = vec![0, 0, 0];
+    encode_addr(&mut p, target).unwrap();
+    p.extend(data);
+    p
+}
+
+#[tokio::test]
+async fn socks5_udp_associate_relays_datagrams_while_the_client_is_connected() {
+    let _l = LOOPBACK.read().await;
+    let echo = udp_echo().await;
+    let (addr, n, _) = spawn_full("socks5://u:password-123@:0?udp=true&bypass=127.0.0.9", &[]).await;
+    let (ctrl, relay) = socks5_cmd(&addr, UDP_ASSOCIATE, "0.0.0.0:0").await;
+    let relay: SocketAddr = relay.unwrap().parse().unwrap();
+    assert_eq!(relay.ip(), ip("127.0.0.1"), "on the address the client connected to");
+    let c = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mut b = [0u8; 2048];
+    for msg in [&b"one"[..], b"two"] {
+        c.send_to(&udp_packet(&echo.to_string(), msg), relay).await.unwrap();
+        let (k, from) = within(c.recv_from(&mut b)).await.unwrap();
+        assert_eq!(from, relay);
+        assert_eq!(
+            &b[..k],
+            &udp_packet(&echo.to_string(), msg)[..],
+            "the reply names its source"
+        );
+    }
+    // a name works too; a fragment, a denied destination, and a stranger are dropped
+    c.send_to(&udp_packet(&format!("localhost:{}", echo.port()), b"named"), relay)
+        .await
+        .unwrap();
+    let (k, _) = within(c.recv_from(&mut b)).await.unwrap();
+    assert!(b[..k].ends_with(b"named"));
+    let mut frag = udp_packet(&echo.to_string(), b"frag");
+    frag[2] = 1;
+    c.send_to(&frag, relay).await.unwrap();
+    c.send_to(&udp_packet("127.0.0.9:9", b"denied"), relay).await.unwrap();
+    let stranger = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    stranger
+        .send_to(&udp_packet(&echo.to_string(), b"not mine"), relay)
+        .await
+        .unwrap();
+    // a datagram from an address the client never sent to is not passed on
+    stranger.send_to(b"spoofed reply", relay).await.unwrap();
+    c.send_to(&udp_packet(&echo.to_string(), b"last"), relay).await.unwrap();
+    let (k, _) = within(c.recv_from(&mut b)).await.unwrap();
+    assert!(
+        b[..k].ends_with(b"last"),
+        "only the echo of 'last' arrives: {:?}",
+        &b[..k]
+    );
+    assert!(
+        timeout(Duration::from_millis(100), stranger.recv_from(&mut b))
+            .await
+            .is_err()
+    );
+    // replies are let through from every address the client sent to, not only the latest
+    let (p1, p2) = (
+        UdpSocket::bind("127.0.0.1:0").await.unwrap(),
+        UdpSocket::bind("127.0.0.1:0").await.unwrap(),
+    );
+    for p in [&p1, &p2] {
+        c.send_to(&udp_packet(&p.local_addr().unwrap().to_string(), b"hi"), relay)
+            .await
+            .unwrap();
+        within(p.recv_from(&mut b)).await.unwrap();
+    }
+    p1.send_to(b"from p1", relay).await.unwrap();
+    let (k, _) = within(c.recv_from(&mut b)).await.unwrap();
+    assert_eq!(
+        &b[..k],
+        &udp_packet(&p1.local_addr().unwrap().to_string(), b"from p1")[..]
+    );
+    assert_eq!(n.stats.denied.load(Relaxed), 1);
+    assert_eq!(n.stats.bytes_in.load(Relaxed), (3 + 3 + 5 + 4 + 2 + 2) as u64);
+    assert_eq!((n.stats.conns.load(Relaxed), n.stats.active.load(Relaxed)), (1, 1));
+    // closing the TCP connection ends the association
+    drop(ctrl);
+    let mut done = false;
+    for _ in 0..100 {
+        done = n.stats.active.load(Relaxed) == 0;
+        if done {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(done);
+    c.send_to(&udp_packet(&echo.to_string(), b"late"), relay).await.unwrap();
+    assert!(timeout(Duration::from_millis(100), c.recv_from(&mut b)).await.is_err());
+}
+
+#[tokio::test]
+async fn socks5_udp_associate_with_a_client_port_only_accepts_that_port() {
+    let _l = LOOPBACK.read().await;
+    let echo = udp_echo().await;
+    let addr = spawn("socks5://u:password-123@:0?udp=true", &[]).await;
+    let c = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let other = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let (_ctrl, relay) = socks5_cmd(&addr, UDP_ASSOCIATE, &c.local_addr().unwrap().to_string()).await;
+    let relay: SocketAddr = relay.unwrap().parse().unwrap();
+    let mut b = [0u8; 2048];
+    other
+        .send_to(&udp_packet(&echo.to_string(), b"x"), relay)
+        .await
+        .unwrap();
+    assert!(
+        timeout(Duration::from_millis(100), other.recv_from(&mut b))
+            .await
+            .is_err()
+    );
+    c.send_to(&udp_packet(&echo.to_string(), b"y"), relay).await.unwrap();
+    assert!(within(c.recv_from(&mut b)).await.is_ok());
+}
+
+#[tokio::test]
+async fn socks5_bind_waits_for_a_connection_and_relays_it() {
+    let _l = LOOPBACK.read().await;
+    let (addr, n, _) = spawn_full("socks5://u:password-123@:0?bind=true", &[]).await;
+    // two waiters for the same requested address share one port
+    let (mut w1, bound) = socks5_cmd(&addr, BIND, "127.0.0.1:0").await;
+    let bound = bound.unwrap();
+    let (mut w2, bound2) = socks5_cmd(&addr, BIND, "127.0.0.1:0").await;
+    assert_eq!(bound2.unwrap(), bound);
+    let mut ws = Vec::new();
+    for _ in 0..2 {
+        let mut c = TcpStream::connect(&bound).await.unwrap();
+        c.write_all(b"hello").await.unwrap();
+        ws.push((c.local_addr().unwrap().to_string(), c));
+    }
+    let mut got = Vec::new();
+    for w in [&mut w1, &mut w2] {
+        let from = within(socks5_reply(w, "second")).await.unwrap();
+        let mut b = [0u8; 5];
+        within(w.read_exact(&mut b)).await.unwrap();
+        assert_eq!(&b, b"hello");
+        w.write_all(from.as_bytes()).await.unwrap();
+        got.push(from);
+    }
+    got.sort();
+    let mut want: Vec<String> = ws.iter().map(|(a, _)| a.clone()).collect();
+    want.sort();
+    assert_eq!(got, want, "the second reply names the connecting peer");
+    for (a, c) in &mut ws {
+        let mut b = vec![0u8; a.len()];
+        within(c.read_exact(&mut b)).await.unwrap();
+        assert_eq!(&b, a.as_bytes(), "each connection reached its own waiter");
+    }
+    assert_eq!(n.stats.conns.load(Relaxed), 2);
+}
+
+#[tokio::test]
+async fn socks5_bind_errors() {
+    let _l = LOOPBACK.read().await;
+    let addr = spawn("socks5://u:password-123@:0?bind=true", &[]).await;
+    let (_, r) = socks5_cmd(&addr, BIND, "localhost:0").await;
+    assert!(r.unwrap_err().to_string().contains("code 1"));
+    // a port another user holds cannot be taken over
+    let taken = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (_, r) = socks5_cmd(&addr, BIND, &taken.local_addr().unwrap().to_string()).await;
+    assert!(r.unwrap_err().to_string().contains("code 1"));
+    let w = BindWaiter::open("127.0.0.1:0", "alice").unwrap();
+    let port = w.addr().to_string();
+    assert!(BindWaiter::open(&port, "bob").is_err(), "bob cannot share alice's port");
+    assert!(
+        BindWaiter::open(&port, "alice").is_err(),
+        "the key is the requested address"
+    );
+}
+
+#[tokio::test]
+async fn bind_port_stays_open_for_the_grace_period_without_waiters() {
+    tokio::time::pause();
+    let w = BindWaiter::open("127.0.0.1:0", "grace").unwrap();
+    let key = ("grace".to_string(), "127.0.0.1:0".to_string());
+    drop(w);
+    let open = || lock(&BINDS).contains_key(&key);
+    tokio::time::sleep(BIND_GRACE - Duration::from_millis(1)).await;
+    assert!(open());
+    let w2 = BindWaiter::open("127.0.0.1:0", "grace").unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(open(), "a waiter is back: the first grace timer leaves it open");
+    drop(w2);
+    tokio::time::sleep(BIND_GRACE + Duration::from_millis(1)).await;
+    tokio::task::yield_now().await;
+    assert!(!open());
+}
+
+#[tokio::test]
+async fn dial_bind_needs_a_socks5_last_hop() {
+    for chain in [vec![], vec![Hop::new(node("http://h:1"))]] {
+        let e = dial_bind(&chain, "0.0.0.0:1").await.err().unwrap();
+        assert!(e.to_string().contains("socks5"), "{e}");
+    }
+}
+
+#[tokio::test]
+async fn rtcp_forwards_connections_from_the_last_hop_back_to_the_target() {
+    let _l = LOOPBACK.read().await;
+    let echo = echo_server().await;
+    let server = spawn("socks5://u:password-123@:0?bind=true", &[]).await;
+    let remote = closed_port().await;
+    let n = Arc::new(node(&format!("rtcp://{remote}/{echo}")));
+    // bypass= does not apply to BIND: the port must open on the last hop, not here
+    let chain = Arc::new(vec![Hop::new(node(&format!(
+        "socks5://u:password-123@{server}?bypass=127.0.0.1"
+    )))]);
+    rtcp_serve(n.clone(), chain).await;
+    let mut s = None;
+    for _ in 0..200 {
+        if let Ok(c) = TcpStream::connect(&remote).await {
+            s = Some(c);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let mut s = s.expect("the remote port opened");
+    echo_roundtrip(&mut s, b"back through the tunnel").await;
+    let mut more = Vec::new();
+    for i in 0..8 {
+        let mut c = TcpStream::connect(&remote).await.unwrap();
+        echo_roundtrip(&mut c, format!("burst {i}").as_bytes()).await;
+        more.push(c);
+    }
+    assert_eq!(n.stats.conns.load(Relaxed), 9);
+}
+
+#[tokio::test]
+async fn udp_forward_relays_per_client_and_expires_idle_sessions() {
+    let _l = LOOPBACK.read().await;
+    let echo = udp_echo().await;
+    let mut n = node(&format!("udp://127.0.0.1:0/{echo}?ttl=200ms"));
+    let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = sock.local_addr().unwrap();
+    n.addr = addr.to_string();
+    let n = Arc::new(n);
+    tokio::spawn(udp_serve(sock, n.clone()));
+    let (a, b) = (
+        UdpSocket::bind("127.0.0.1:0").await.unwrap(),
+        UdpSocket::bind("127.0.0.1:0").await.unwrap(),
+    );
+    let mut buf = [0u8; 64];
+    for (c, msg) in [(&a, &b"from a"[..]), (&b, b"from b"), (&a, b"a again")] {
+        c.send_to(msg, addr).await.unwrap();
+        let (k, from) = within(c.recv_from(&mut buf)).await.unwrap();
+        assert_eq!((&buf[..k], from), (msg, addr));
+    }
+    assert_eq!((n.stats.conns.load(Relaxed), n.stats.active.load(Relaxed)), (2, 2));
+    assert_eq!(n.stats.bytes_in.load(Relaxed), 19);
+    // traffic keeps a session alive past ttl; silence ends it
+    for _ in 0..4 {
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        a.send_to(b"k", addr).await.unwrap();
+        within(a.recv_from(&mut buf)).await.unwrap();
+    }
+    assert_eq!(n.stats.conns.load(Relaxed), 2, "a's session lived on");
+    let mut ok = false;
+    for _ in 0..100 {
+        ok = n.stats.active.load(Relaxed) == 0;
+        if ok {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(ok, "both sessions expired");
+    a.send_to(b"new", addr).await.unwrap();
+    within(a.recv_from(&mut buf)).await.unwrap();
+    assert_eq!(n.stats.conns.load(Relaxed), 3);
+}
+
+#[tokio::test]
+async fn udp_forward_admission() {
+    let _l = LOOPBACK.read().await;
+    let echo = udp_echo().await;
+    let n = Arc::new(node(&format!("udp://127.0.0.1:0/{echo}?admission=~10.0.0.0/8")));
+    let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = sock.local_addr().unwrap();
+    tokio::spawn(udp_serve(sock, n.clone()));
+    let c = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    c.send_to(b"x", addr).await.unwrap();
+    let mut b = [0u8; 8];
+    assert!(timeout(Duration::from_millis(100), c.recv_from(&mut b)).await.is_err());
+    assert_eq!(n.stats.dropped.load(Relaxed), 1);
 }
 
 #[cfg(feature = "tls")]

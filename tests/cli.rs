@@ -254,6 +254,43 @@ fn parameters_are_checked_where_they_are_used() {
         "only -F chain nodes take several addresses",
     );
     fails_with(&["-L", ":1", "-metrics"], Some(AUTH), "-metrics needs a value");
+    for (args, msg) in [
+        (
+            &["-L", "udp://:1/h:1", "-F", "socks5://h:1"][..],
+            "cannot be used with -F",
+        ),
+        (
+            &["-L", "socks5://:1?udp=true", "-F", "socks5://h:1"],
+            "cannot be used with -F",
+        ),
+        (
+            &["-L", "rtcp://:1/h:1"],
+            "rtcp:// needs a -F chain whose last hop is socks5://",
+        ),
+        (
+            &["-L", "rtcp://:1/h:1", "-F", "http://h:1"],
+            "rtcp:// needs a -F chain whose last hop is socks5://",
+        ),
+        (
+            &["-L", "rtcp://:1/a:1,b:1", "-F", "socks5://h:1"],
+            "rtcp:// listener needs a /host:port target",
+        ),
+        (&["-L", "http://:1?udp=true"], "udp= is not valid on http:// listeners"),
+        (
+            &["-L", "tcp://:1/h:1?bind=true"],
+            "bind= is not valid on tcp:// listeners",
+        ),
+        (
+            &["-L", "udp://:1/h:1?climiter=1"],
+            "climiter= is not valid on udp:// listeners",
+        ),
+        (&["-L", "udp://:1"], "udp:// listener needs a /host:port target"),
+        (&["-L", "tcp://:1/h"], "tcp:// listener needs a /host:port target"),
+        (&["-L", "tcp://:1-2000/h:1"], "larger than 1024"),
+        (&["-L", ":1", "-F", "socks5://h:1-2"], "chain nodes take no port range"),
+    ] {
+        fails_with(args, Some(AUTH), msg);
+    }
 }
 
 /// A file in the temp directory, removed on drop.

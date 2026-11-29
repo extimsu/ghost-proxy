@@ -17,6 +17,16 @@ pub async fn connect(addr: &str) -> io::Result<TcpStream> {
 /// Connect to `target` directly, to an address `policy` allows. The name is resolved once
 /// and only checked addresses are dialed, so DNS rebinding cannot reach a denied one.
 pub async fn connect_allowed(target: &str, policy: &Policy) -> io::Result<TcpStream> {
+    let allowed = resolve_allowed(target, policy).await?;
+    let s = timeout(DIAL_TIMEOUT, TcpStream::connect(&allowed[..]))
+        .await
+        .map_err(|_| err(format!("dial {target}: timed out")))??;
+    tune(&s);
+    Ok(s)
+}
+
+/// The addresses of `target` that `policy` allows; an error if there are none.
+pub async fn resolve_allowed(target: &str, policy: &Policy) -> io::Result<Vec<SocketAddr>> {
     let (host, _) = split_host_port(target).ok_or_else(|| err(format!("bad address {target}")))?;
     let addrs: Vec<SocketAddr> = timeout(DIAL_TIMEOUT, tokio::net::lookup_host(target))
         .await
@@ -33,23 +43,67 @@ pub async fn connect_allowed(target: &str, policy: &Policy) -> io::Result<TcpStr
             false => denied(format!("{target}: destination not allowed")),
         });
     }
-    let s = timeout(DIAL_TIMEOUT, TcpStream::connect(&allowed[..]))
-        .await
-        .map_err(|_| err(format!("dial {target}: timed out")))??;
-    tune(&s);
-    Ok(s)
+    Ok(allowed)
 }
 
-/// One -F hop: one or more interchangeable nodes (`a:1,b:2`), and which one to use next.
+/// Picks one of several interchangeable choices (a hop's nodes, a forward's targets) by
+/// strategy, skipping those that failed recently.
 #[derive(Debug)]
-pub struct Hop {
-    pub nodes: Vec<Node>,
-    pub bypass: Option<Rules>,
+pub struct Selector {
     strategy: Strategy,
     max_fails: u32,
     fail_timeout: Duration,
     next: AtomicUsize,
-    fails: Mutex<Vec<(u32, Option<Instant>)>>, // per node: failures in a row, and the last one
+    fails: Mutex<Vec<(u32, Option<Instant>)>>, // per choice: failures in a row, and the last one
+}
+
+impl Selector {
+    pub fn new(len: usize, n: &Node) -> Selector {
+        Selector {
+            strategy: n.strategy,
+            max_fails: n.max_fails,
+            fail_timeout: n.fail_timeout,
+            next: AtomicUsize::new(0),
+            fails: Mutex::new(vec![(0, None); len]),
+        }
+    }
+
+    /// A choice is out after `max_fails` failures in a row, until `fail_timeout` after the last one.
+    pub fn available(&self, i: usize) -> bool {
+        let (n, last) = lock(&self.fails)[i];
+        n < self.max_fails || last.is_some_and(|t| t.elapsed() >= self.fail_timeout)
+    }
+
+    /// The choice to use: by strategy among the available ones, or by strategy if none is.
+    pub fn pick(&self) -> usize {
+        let n = lock(&self.fails).len();
+        let start = match self.strategy {
+            Strategy::Round => self.next.fetch_add(1, Relaxed) % n,
+            Strategy::Random => RandomState::new().build_hasher().finish() as usize % n,
+            Strategy::Fifo => 0,
+        };
+        (0..n)
+            .map(|k| (start + k) % n)
+            .find(|&i| self.available(i))
+            .unwrap_or(start)
+    }
+
+    pub fn failed(&self, i: usize) {
+        let mut f = lock(&self.fails);
+        f[i] = (f[i].0.saturating_add(1), Some(Instant::now()));
+    }
+
+    pub fn succeeded(&self, i: usize) {
+        lock(&self.fails)[i] = (0, None);
+    }
+}
+
+/// One -F hop: one or more interchangeable nodes (`a:1,b:2`).
+#[derive(Debug)]
+pub struct Hop {
+    pub nodes: Vec<Node>,
+    pub bypass: Option<Rules>,
+    sel: Selector,
 }
 
 impl Hop {
@@ -65,13 +119,9 @@ impl Hop {
             })
             .collect();
         Hop {
-            fails: Mutex::new(vec![(0, None); nodes.len()]),
+            sel: Selector::new(nodes.len(), &n),
             nodes,
             bypass: n.policy.bypass,
-            strategy: n.strategy,
-            max_fails: n.max_fails,
-            fail_timeout: n.fail_timeout,
-            next: AtomicUsize::new(0),
         }
     }
 
@@ -80,34 +130,21 @@ impl Hop {
         self.bypass.as_ref().is_some_and(|r| r.hit_host(host) != r.whitelist)
     }
 
-    /// A node is out after `max_fails` failures in a row, until `fail_timeout` after the last one.
     pub fn available(&self, i: usize) -> bool {
-        let (n, last) = lock(&self.fails)[i];
-        n < self.max_fails || last.is_some_and(|t| t.elapsed() >= self.fail_timeout)
+        self.sel.available(i)
     }
 
-    /// The node to use: by strategy among the available ones, or by strategy if none is.
     pub fn pick(&self) -> usize {
-        let n = self.nodes.len();
-        let start = match self.strategy {
-            Strategy::Round => self.next.fetch_add(1, Relaxed) % n,
-            Strategy::Random => RandomState::new().build_hasher().finish() as usize % n,
-            Strategy::Fifo => 0,
-        };
-        (0..n)
-            .map(|k| (start + k) % n)
-            .find(|&i| self.available(i))
-            .unwrap_or(start)
+        self.sel.pick()
     }
 
     pub fn failed(&self, i: usize) {
-        let mut f = lock(&self.fails);
-        f[i] = (f[i].0.saturating_add(1), Some(Instant::now()));
+        self.sel.failed(i);
         Stats::add(&self.nodes[i].stats.errors, 1);
     }
 
     pub fn succeeded(&self, i: usize) {
-        lock(&self.fails)[i] = (0, None);
+        self.sel.succeeded(i);
         Stats::add(&self.nodes[i].stats.conns, 1);
     }
 }
@@ -119,10 +156,33 @@ impl From<Node> for Hop {
 }
 
 pub async fn dial(chain: &[Hop], target: &str, policy: &Policy) -> io::Result<Stream> {
+    dial_cmd(chain, target, policy, CONNECT).await.map(|(s, _)| s)
+}
+
+/// SOCKS5 commands for the last hop.
+pub const CONNECT: u8 = 1;
+pub const BIND: u8 = 2;
+
+/// Ask the chain's last hop (a SOCKS5 node) to listen on `addr`; returns the stream and the
+/// address it bound. The stream then waits for the second BIND reply.
+pub async fn dial_bind(chain: &[Hop], addr: &str) -> io::Result<(Stream, String)> {
+    dial_cmd(chain, addr, &Policy::default(), BIND).await
+}
+
+async fn dial_cmd(chain: &[Hop], target: &str, policy: &Policy, cmd: u8) -> io::Result<(Stream, String)> {
     let host = split_host_port(target).map_or(target, |(h, _)| h);
-    let chain = &chain[..chain.iter().position(|h| h.skips(host)).unwrap_or(chain.len())];
+    if cmd == BIND {
+        // the port is opened on the last hop, so the whole chain is used
+        if chain.last().is_none_or(|h| h.nodes[0].scheme != "socks5") {
+            return Err(err("bind needs a chain ending in a socks5 node"));
+        }
+    }
+    let chain = match cmd {
+        BIND => chain,
+        _ => &chain[..chain.iter().position(|h| h.skips(host)).unwrap_or(chain.len())],
+    };
     if chain.is_empty() {
-        return Ok(Box::new(connect_allowed(target, policy).await?));
+        return Ok((Box::new(connect_allowed(target, policy).await?), String::new()));
     }
     if !policy.allows(host, None) {
         return Err(denied(format!("{target}: destination not allowed")));
@@ -132,7 +192,7 @@ pub async fn dial(chain: &[Hop], target: &str, policy: &Policy) -> io::Result<St
     let mut last = None;
     for _ in 0..attempts {
         let picks: Vec<usize> = chain.iter().map(Hop::pick).collect();
-        match dial_once(chain, &picks, target).await {
+        match dial_once(chain, &picks, target, cmd).await {
             Ok(s) => {
                 chain.iter().zip(&picks).for_each(|(h, &i)| h.succeeded(i));
                 return Ok(s);
@@ -149,7 +209,12 @@ pub async fn dial(chain: &[Hop], target: &str, policy: &Policy) -> io::Result<St
 
 /// One try through the picked nodes. On failure, also returns which hop's node is to blame;
 /// None when the target refused or is not allowed, which another node would not change.
-async fn dial_once(chain: &[Hop], picks: &[usize], target: &str) -> Result<Stream, (Option<usize>, io::Error)> {
+async fn dial_once(
+    chain: &[Hop],
+    picks: &[usize],
+    target: &str,
+    cmd: u8,
+) -> Result<(Stream, String), (Option<usize>, io::Error)> {
     let node = |i: usize| &chain[i].nodes[picks[i]];
     let mut s: Stream = Box::new(connect(&node(0).addr).await.map_err(|e| (Some(0), e))?);
     for i in 0..chain.len() {
@@ -160,20 +225,24 @@ async fn dial_once(chain: &[Hop], picks: &[usize], target: &str) -> Result<Strea
         let last = i + 1 == chain.len();
         let next = if last { target } else { &node(i + 1).addr };
         let res = match n.scheme.as_str() {
-            "http" => http_connect(&mut s, n, next).await,
-            _ => socks5_connect(&mut s, n, next).await,
+            "http" => http_connect(&mut s, n, next).await.map(|_| String::new()),
+            _ => socks5_request(&mut s, n, next, if last { cmd } else { CONNECT }).await,
         };
-        if let Err(e) = res {
-            // ConnectionRefused: the hop answered, but could not reach `next`.
-            let blame = match (is_denied(&e), e.kind() == io::ErrorKind::ConnectionRefused) {
-                (true, _) => None,
-                (false, true) => (!last).then_some(i + 1),
-                (false, false) => Some(i),
-            };
-            return Err((blame, e));
+        match res {
+            Ok(bound) if last => return Ok((s, bound)),
+            Ok(_) => continue,
+            Err(e) => {
+                // ConnectionRefused: the hop answered, but could not reach `next`.
+                let blame = match (is_denied(&e), e.kind() == io::ErrorKind::ConnectionRefused) {
+                    (true, _) => None,
+                    (false, true) => (!last).then_some(i + 1),
+                    (false, false) => Some(i),
+                };
+                return Err((blame, e));
+            }
         }
     }
-    Ok(s)
+    unreachable!("the last hop returns")
 }
 
 /// The hop answered but could not (or would not) open the connection to `target`.
@@ -217,6 +286,16 @@ pub async fn socks5_connect<S: AsyncRead + AsyncWrite + Unpin + ?Sized>(
     node: &Node,
     target: &str,
 ) -> io::Result<()> {
+    socks5_request(s, node, target, CONNECT).await.map(drop)
+}
+
+/// A SOCKS5 request (CONNECT or BIND); returns the address in the server's reply.
+pub async fn socks5_request<S: AsyncRead + AsyncWrite + Unpin + ?Sized>(
+    s: &mut S,
+    node: &Node,
+    target: &str,
+    cmd: u8,
+) -> io::Result<String> {
     let method = if node.auth.is_some() { 2 } else { 0 };
     send(s, &[5, 1, method]).await?;
     let mut r = [0u8; 2];
@@ -235,17 +314,32 @@ pub async fn socks5_connect<S: AsyncRead + AsyncWrite + Unpin + ?Sized>(
             return Err(err(format!("socks5 {}: authentication failed", node.addr)));
         }
     }
-    let mut req = vec![5, 1, 0];
+    let mut req = vec![5, cmd, 0];
     encode_addr(&mut req, target)?;
     send(s, &req).await?;
+    socks5_reply(
+        s,
+        &format!(
+            "socks5 {}: {} {target}",
+            node.addr,
+            if cmd == BIND { "bind" } else { "connect" }
+        ),
+    )
+    .await
+}
+
+/// A SOCKS5 reply; returns its address. `what` describes the request for errors.
+pub async fn socks5_reply<S: AsyncRead + Unpin + ?Sized>(s: &mut S, what: &str) -> io::Result<String> {
     let mut h = [0u8; 4];
     s.read_exact(&mut h).await?;
+    if h[0] != 5 {
+        return Err(err(format!("{what}: not a SOCKS5 reply")));
+    }
     if h[1] != 0 {
-        let msg = format!("socks5 {}: connect {target} failed (code {})", node.addr, h[1]);
+        let msg = format!("{what} failed (code {})", h[1]);
         return Err(if h[1] == 2 { denied(msg) } else { refused(msg) });
     }
-    read_addr(s, h[3]).await?;
-    Ok(())
+    read_addr(s, h[3]).await
 }
 
 pub fn encode_addr(buf: &mut Vec<u8>, target: &str) -> io::Result<()> {

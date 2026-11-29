@@ -49,8 +49,8 @@ shorter than 12 bytes.
 | `scheme` | Case-insensitive. Defaults to `auto` when omitted. |
 | `user:pass@` | Required on proxy listeners unless `GHOST_AUTH` is set; optional on `-F` chain nodes. Splits at the **last** `@`, then at the **first** `:`, so `pass` may contain `:` and `@` but `user` may not contain `:`. Each part is at most 255 bytes. Not URL-decoded: `%40` stays `%40`. `user@` with no colon means an empty password, which listeners reject. |
 | `host` | Hostname, IPv4 address, or IPv6 address in brackets (`[::1]`). Empty means `0.0.0.0` (all IPv4 interfaces). On `-F`, a comma-separated list `host1:port,host2:port` makes one hop of several interchangeable nodes. They share the scheme, credentials and parameters. |
-| `port` | Required, 0–65535. |
-| `/target-host:port` | Required for `tcp://` listeners, ignored elsewhere. |
+| `port` | Required, 0–65535. On a listener, a range `lo-hi` (at most 1024 ports) starts one listener per port. They share the parameters and limits, and each has its own metrics. |
+| `/target-host:port` | Required for `tcp://`, `udp://` and `rtcp://` listeners, ignored elsewhere. On `tcp://` and `udp://`, a comma-separated list `a:22,b:22` gives several targets, picked by `strategy=`. A port range `host:lo-hi` of the same size as the listen range maps port by port. |
 | `?param=value` | See [Parameters](#parameters). Unknown parameters, parameters given twice, and parameters that would have no effect where they are given are an error. Values are not URL-decoded and cannot contain `&` or `@`. |
 
 Examples:
@@ -61,6 +61,10 @@ Examples:
 | `http://alice:correct-horse-battery@127.0.0.1:8080` | HTTP proxy on localhost with inline credentials |
 | `socks5://[::]:1080` | SOCKS5 on all IPv6 interfaces |
 | `tcp://:2222/10.0.0.5:22` | Forward port 2222 to `10.0.0.5:22` |
+| `tcp://:2222/a:22,b:22?strategy=fifo` | Forward to `a:22`, or to `b:22` while `a` is down |
+| `tcp://:8000-8009/10.0.0.5:9000-9009` | Forward ports 8000…8009 to 9000…9009 |
+| `udp://:5353/1.1.1.1:53` | Forward UDP port 5353 to `1.1.1.1:53` |
+| `rtcp://:8022/127.0.0.1:22` | (with `-F socks5://…`) Port 8022 on the last hop reaches local port 22 |
 | `https://:8443?certFile=/tls/cert.pem&keyFile=/tls/key.pem` | HTTP proxy over TLS 1.3 |
 | `https://alice:pw@vps.example.com:8443?caFile=/tls/cert.pem` | (`-F`) TLS hop to a server with a self-signed certificate |
 | `http://:8080?authFile=/etc/ghost/users&bypass=private` | HTTP proxy for several users that cannot reach private networks |
@@ -78,9 +82,12 @@ Examples:
 | `limiter.in=SIZE`, `limiter.out=SIZE` | proxy and `tcp` listeners | Bandwidth of the whole listener, shared by all its connections: `in` is what clients send, `out` what they receive. |
 | `limiter.conn.in=SIZE`, `limiter.conn.out=SIZE` | proxy and `tcp` listeners | The same per connection. Combines with the listener limit; the stricter one applies. |
 | `climiter=N` | proxy and `tcp` listeners | At most `N` connections at once on this listener. Further clients are closed at once. |
-| `strategy=round\|random\|fifo` | chain nodes | Which node of the hop a connection uses. `round` (default, also `rr`): each in turn. `random` (`rand`). `fifo` (`ha`): the first available one, so the others are standbys. Unavailable nodes are skipped. If every node is unavailable, all are tried anyway. |
-| `maxFails=N` | chain nodes | Failures in a row (default `1`) after which a node is unavailable. |
-| `failTimeout=DURATION` | chain nodes | How long an unavailable node rests after its last failure before it is tried again (default `30s`). |
+| `udp=true` | `socks5` and `auto` listeners | Allow SOCKS5 UDP ASSOCIATE. Datagrams go directly to their destination, under the same [destination policy](#destination-policy). Cannot be combined with `-F`. |
+| `bind=true` | `socks5` and `auto` listeners | Allow SOCKS5 BIND, which `rtcp://` clients use to open a port on this server. See [BIND](#bind-and-rtcp). |
+| `ttl=DURATION` | `udp` listeners | A client's session ends after this long without a datagram either way (default `60s`). |
+| `strategy=round\|random\|fifo` | chain nodes, `tcp` and `udp` listeners | Which node of the hop a connection uses. `round` (default, also `rr`): each in turn. `random` (`rand`). `fifo` (`ha`): the first available one, so the others are standbys. Unavailable nodes are skipped. If every node is unavailable, all are tried anyway. |
+| `maxFails=N` | chain nodes, `tcp` and `udp` listeners | Failures in a row (default `1`) after which a node is unavailable. |
+| `failTimeout=DURATION` | chain nodes, `tcp` and `udp` listeners | How long an unavailable node rests after its last failure before it is tried again (default `30s`). |
 | `bypass=RULES` | chain nodes | Targets that go around this hop and every later one (gost's split routing): from the previous hop, or directly when it is the first hop. With `~`, only matching targets use the hop. Matched against the requested name or IP literal. |
 
 `cert`, `key`, `ca` are accepted as aliases. `SIZE` is bytes per second: a number with an
@@ -130,7 +137,9 @@ failed login. `tcp://` listeners have no destination policy: the administrator c
 | `socks5`, `socks` | SOCKS5 proxy. |
 | `https`, `http+tls` | HTTP proxy over TLS 1.3 only, ALPN `http/1.1`. Needs `certFile` and `keyFile`. |
 | `socks5+tls`, `socks+tls` | SOCKS5 over TLS 1.3 only. Needs `certFile` and `keyFile`. |
-| `tcp` | Connects every incoming connection to the target (through the chain, if any). No authentication; the `user:pass@` part is ignored. |
+| `tcp` | Connects every incoming connection to the target (through the chain, if any). With several targets, a target that cannot be reached is marked failed and the next one is tried. No authentication; the `user:pass@` part is ignored. |
+| `udp` | Relays datagrams to the target. Each client address gets its own socket to the target, and its session ends after `ttl` without traffic. Directly only: `-F` is an error. No authentication. |
+| `rtcp` | Remote port forwarding. Asks the last `-F` hop, which must be `socks5` with `bind=true`, to listen on `host:port`. Each connection there comes back through the chain and is connected to the target. `host` must be an IP address (`:8022` means `0.0.0.0:8022`). Keeps 4 waiting BIND requests open and reconnects with backoff (1 s to 30 s) when the chain fails. |
 
 TLS schemes need the `tls` cargo feature, which is on by default. A binary built with
 `--no-default-features` exits with code `2` and `built without TLS support` if a node uses one.
@@ -185,10 +194,27 @@ Each plain-HTTP client connection carries one request. `CONNECT` tunnels have no
 | `CONNECT` succeeds | reply `0x00` |
 | Destination refused by the [destination policy](#destination-policy) | reply `0x02` (not allowed by ruleset) |
 | Destination or chain unreachable | reply `0x05` (connection refused) |
-| `BIND` or `UDP ASSOCIATE` | reply `0x07` (command not supported) |
+| `BIND` or `UDP ASSOCIATE` without `bind=true` / `udp=true` | reply `0x02` |
+| `UDP ASSOCIATE` | reply `0x00` with the relay's address (the IP the client connected to, a random port) |
+| `BIND` with a name instead of an IP, or a port that cannot be bound | reply `0x01` (general failure) |
+| Any other command | reply `0x07` (command not supported) |
 
-Address types IPv4, IPv6 and domain name are all accepted. The bound address in replies is always
-`0.0.0.0:0`.
+Address types IPv4, IPv6 and domain name are all accepted. The bound address in `CONNECT` replies
+is always `0.0.0.0:0`.
+
+**UDP ASSOCIATE** (RFC 1928). The association lasts as long as the TCP connection. The relay
+takes datagrams only from the client's IP, and only from the port given in the request if it is
+not `0`. Replies are passed back only from addresses the client sent to. Fragmented datagrams
+(`FRAG` ≠ 0) are dropped. `limiter.*` does not apply to UDP.
+
+### BIND and rtcp
+
+`BIND` follows RFC 1928: the first reply gives the bound address, and the second reply comes when a
+connection arrives and gives the peer's address. Then the connection is relayed. Several BIND
+requests from the same user for the same address share one listening port, so an `rtcp://`
+client can keep several waiting. The port stays open for 10 s after the last waiter leaves, so a
+reconnecting client does not lose connections. Another user cannot bind a port that is in use.
+The bound port has no authentication: anyone who reaches it reaches the `rtcp://` client's target.
 
 ## Limits and timeouts
 
@@ -298,7 +324,7 @@ Accepted by go-gost but **not** by Ghost-Proxy:
 |---|---|
 | Transports | WebSocket (ws/wss/mws), HTTP/2, gRPC, QUIC, KCP, SSH, obfs, PHT, ICMP |
 | Proxy protocols | relay, Shadowsocks, SNI, SOCKS4/4a, HTTP/3, DNS proxy |
-| Forwarding | UDP forwarding, reverse forwarding (`rtcp`/`rudp`), SOCKS5 UDP ASSOCIATE and BIND |
+| Forwarding | `rudp` (reverse UDP), UDP through a `-F` chain (gost's UDP-over-TCP), gost's multiplexed BIND extension |
 | Networking | TUN/TAP, transparent proxy (redirect/tproxy), multiplexing |
 | Operations | YAML/JSON config files, web API, hot reload, log levels |
 | Routing | `hash` strategy, health probes, chain groups, hosts mapping, custom DNS resolvers, request-rate limits, per-IP limits |

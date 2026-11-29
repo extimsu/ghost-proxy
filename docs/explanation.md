@@ -103,7 +103,10 @@ traffic is HTTPS.
 - **Slow clients filling the connection cap from many addresses.** One IP can hold at most 128
   unfinished handshakes, but 32 or more attacking addresses together can still fill the 4096
   slots for up to 30 seconds at a time.
-- **`tcp://` forwards.** These have no authentication at all.
+- **`tcp://` and `udp://` forwards, and ports opened by BIND.** These have no authentication at
+  all. With `bind=true`, any user of a SOCKS5 listener can open a port on the server (any port not in
+  use that the OS lets the proxy bind) that anyone can connect to. Enable it
+  only for users you would trust with that.
 - **Abuse by authorised users, unless you limit it.** By default an authorised client can reach
   everything except the proxy host itself, including the host's private network, and use all the
   bandwidth. Use `bypass=private` (or a whitelist) and `limiter.*` / `climiter=` to narrow that down.
@@ -118,10 +121,11 @@ scheme) so common gost commands work unchanged. It deliberately implements only 
 | Language / runtime | Go | Rust, Tokio |
 | Dependencies | many | four (`tokio`, `socket2`, and `tokio-rustls` + `webpki-roots` for the optional `tls` feature) |
 | Binary / image | tens of MB | about 2 MB, `scratch` image |
-| Protocols | dozens of proxies and transports | HTTP, SOCKS5, TCP forwarding, all over TLS |
+| Protocols | dozens of proxies and transports | HTTP, SOCKS5 (with UDP and BIND), TCP/UDP and remote forwarding, TLS |
 | Configuration | CLI, YAML/JSON, web API | CLI only |
-| Chaining | yes, with load balancing and bypass rules | yes, single fixed chain |
+| Chaining | yes, chain groups, load balancing, bypass rules | one chain; failover, load balancing and bypass rules per hop |
+| UDP over a chain | yes (UDP-over-TCP) | no: UDP is relayed directly |
 
 Being smaller makes Ghost-Proxy easier to audit and gives it a smaller attack surface. If you need
-other transports, UDP or reverse tunnels, use go-gost for now, or request those features. The
+other transports or UDP through a chain, use go-gost for now, or request those features. The
 [reference](reference.md#unsupported-gost-features) lists exactly what is missing.

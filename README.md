@@ -8,14 +8,19 @@ A small, fast HTTP and SOCKS5 proxy, TLS proxy and TCP tunnel written in Rust. I
 [go-gost/gost](https://github.com/go-gost/gost) and uses the same `-L` / `-F` command line.
 
 - **HTTP proxy:** HTTPS tunnels (`CONNECT`) and plain HTTP requests
-- **SOCKS5 proxy:** TCP connections
+- **SOCKS5 proxy:** TCP connections, UDP ASSOCIATE and BIND
 - **Mandatory authentication:** every proxy listener needs a username and a password of 12 or more
-  characters. Clients get locked out after repeated wrong guesses
+  characters, one or many users (`authFile=`). Clients get locked out after repeated wrong guesses
+- **Safe by default:** clients cannot reach the proxy host itself or the cloud metadata service;
+  `bypass=` and `admission=` rules control destinations and client addresses; mutual TLS
 - **TLS 1.3:** `https://` and `socks5+tls://` listeners and chain hops, so credentials and traffic
   are encrypted between proxies
 - **Auto mode:** HTTP and SOCKS5 on the same port
-- **TCP port forwarding:** `-L tcp://:2222/10.0.0.5:22`
-- **Proxy chains:** send traffic through any number of upstream HTTP, SOCKS5 or TLS proxies
+- **Port forwarding:** TCP and UDP (`-L tcp://:2222/10.0.0.5:22`, `udp://`), port ranges, and
+  remote forwarding (`rtcp://`) to expose a service behind NAT through a server
+- **Proxy chains:** send traffic through any number of upstream HTTP, SOCKS5 or TLS proxies, with
+  failover and load balancing across servers (`a:1080,b:1080`) and split routing (`bypass=`)
+- **Limits and metrics:** bandwidth and connection limits, Prometheus metrics (`-metrics`)
 - **Robust:** TCP keepalive drops dead peers, connection caps per server and per client IP
 - **Container-ready:** a static binary of about 2 MB on an empty `scratch` image, running as non-root
   with a read-only filesystem
@@ -78,7 +83,7 @@ GHOST_AUTH=me:a-long-password ./target/release/ghost-proxy -L :8080
 ## Status
 
 Ghost-Proxy covers the commonly used part of gost. Transports other than TLS (WebSocket, QUIC,
-KCP, SSH), UDP, reverse forwarding, YAML config files and the web API are **not** implemented.
+KCP, SSH), UDP through a chain, YAML config files and the web API are **not** implemented.
 See [Unsupported gost features](docs/reference.md#unsupported-gost-features).
 
 Changes are listed in [CHANGELOG.md](CHANGELOG.md). To report a vulnerability, see

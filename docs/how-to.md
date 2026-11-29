@@ -10,6 +10,9 @@ Without Docker, pass the same flags to the binary: `ghost-proxy -L … -F …`.
 - [Run HTTP and SOCKS5 on a single port](#run-http-and-socks5-on-a-single-port)
 - [Chain through upstream proxies](#chain-through-upstream-proxies)
 - [Forward a TCP port](#forward-a-tcp-port)
+- [Forward a range of ports or a UDP port](#forward-a-range-of-ports-or-a-udp-port)
+- [Expose a local service through a server (remote forwarding)](#expose-a-local-service-through-a-server-remote-forwarding)
+- [Relay UDP through SOCKS5](#relay-udp-through-socks5)
 - [Give each person their own password](#give-each-person-their-own-password)
 - [Allow only some client addresses](#allow-only-some-client-addresses)
 - [Control which destinations clients reach](#control-which-destinations-clients-reach)
@@ -164,6 +167,51 @@ command: ["-L", "tcp://:2222/192.168.1.10:22", "-F", "socks5://jump.example.com:
 You can run several forwards from one container by repeating `-L`. All listeners share the same
 `-F` chain. `tcp://` listeners have no authentication: anyone who reaches the port reaches the
 destination, so keep them on `127.0.0.1` or behind a firewall.
+
+To fail over between servers, list several targets: `tcp://:5432/db1:5432,db2:5432?strategy=fifo`.
+
+## Forward a range of ports or a UDP port
+
+```sh
+# 8000…8009 to 9000…9009 on another host
+ghost-proxy -L 'tcp://:8000-8009/10.0.0.5:9000-9009'
+# a local DNS forwarder
+ghost-proxy -L 'udp://127.0.0.1:5353/1.1.1.1:53'
+dig @127.0.0.1 -p 5353 example.com
+```
+
+A range has at most 1024 ports. `udp://` cannot use a `-F` chain. Each client session ends after
+`ttl=` (default `60s`) without traffic.
+
+## Expose a local service through a server (remote forwarding)
+
+To reach the SSH server of a machine behind NAT through a public VPS, run a SOCKS5 listener with
+`bind=true` on the VPS:
+
+```sh
+# on the VPS
+GHOST_AUTH=alice:... ghost-proxy -L 'socks5+tls://:1080?certFile=cert.pem&keyFile=key.pem&bind=true'
+# on the machine behind NAT
+ghost-proxy -L 'rtcp://:8022/127.0.0.1:22' -F 'socks5+tls://alice:...@vps.example.com:1080'
+# anywhere
+ssh -p 8022 user@vps.example.com
+```
+
+The machine behind NAT logs `listening rtcp://0.0.0.0:8022 (on vps.example.com:1080)`. If the
+VPS restarts, it reconnects by itself. Port 8022 on the VPS has no password, so to keep it
+private, bind it to `127.0.0.1:8022` and reach it with an SSH tunnel or a `tcp://` forward.
+
+## Relay UDP through SOCKS5
+
+Add `udp=true` to a SOCKS5 (or `auto`) listener so clients can use UDP ASSOCIATE, for example
+for DNS, games or VoIP:
+
+```sh
+ghost-proxy -L 'socks5://:1080?udp=true'
+```
+
+Datagrams go straight from the proxy to their destination, so `udp=true` cannot be combined with
+`-F`. The [destination policy](reference.md#destination-policy) applies as for TCP.
 
 ## Give each person their own password
 

@@ -27,6 +27,8 @@ All notable changes to this project are documented here. The format follows
 - The connection log line names the user who logged in.
 - Parameters that would have no effect where they are given, or that are given twice, are an
   error instead of being ignored.
+- SOCKS5 BIND and UDP ASSOCIATE without `bind=true` / `udp=true` are answered `0x02` (not
+  allowed) instead of `0x07`.
 
 ### Added
 
@@ -47,6 +49,12 @@ All notable changes to this project are documented here. The format follows
   errors, auth failures, refusals, drops) and per chain node (up, connections, failures).
 - A refusal by an upstream hop's policy (`403`, SOCKS5 `0x02`) is passed on to the client as
   `403` / `0x02` instead of `502` / `0x05`.
+- SOCKS5 UDP ASSOCIATE (`udp=true`) and BIND (`bind=true`) on SOCKS5 listeners.
+- `udp://` port forwarding with per-client sessions (`ttl=`).
+- `rtcp://` remote port forwarding through a chain ending in a SOCKS5 server with `bind=true`.
+- Port ranges on listeners (`tcp://:8000-8009/host:9000-9009`), up to 1024 ports.
+- Several `tcp://` and `udp://` targets (`/a:22,b:22`) with `strategy=`, `maxFails=` and
+  `failTimeout=`.
 - Unit tests for parsing, auth, lockout, both protocols in each direction and TLS, plus
   tests that run the compiled binary.
 
