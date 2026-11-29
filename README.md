@@ -1,22 +1,55 @@
 # Ghost-Proxy
 
-A small, fast HTTP and SOCKS5 proxy and TCP tunnel written in Rust. It reimplements the core of
+[![CI](https://github.com/extimsu/ghost-proxy/actions/workflows/ci.yml/badge.svg)](https://github.com/extimsu/ghost-proxy/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/extimsu/ghost-proxy)](https://github.com/extimsu/ghost-proxy/releases/latest)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
+A small, fast HTTP and SOCKS5 proxy, TLS proxy and TCP tunnel written in Rust. It reimplements the core of
 [go-gost/gost](https://github.com/go-gost/gost) and uses the same `-L` / `-F` command line.
 
 - **HTTP proxy:** HTTPS tunnels (`CONNECT`) and plain HTTP requests
-- **SOCKS5 proxy:** TCP connections, with optional username and password
+- **SOCKS5 proxy:** TCP connections
+- **Mandatory authentication:** every proxy listener needs a username and a password of 12 or more
+  characters. Clients get locked out after repeated wrong guesses
+- **TLS 1.3:** `https://` and `socks5+tls://` listeners and chain hops, so credentials and traffic
+  are encrypted between proxies
 - **Auto mode:** HTTP and SOCKS5 on the same port
 - **TCP port forwarding:** `-L tcp://:2222/10.0.0.5:22`
-- **Proxy chains:** send traffic through any number of upstream HTTP or SOCKS5 proxies
-- **Container-ready:** a static binary of under 1 MB on an empty `scratch` image, running as non-root
+- **Proxy chains:** send traffic through any number of upstream HTTP, SOCKS5 or TLS proxies
+- **Robust:** TCP keepalive drops dead peers, connection caps per server and per client IP
+- **Container-ready:** a static binary of about 2 MB on an empty `scratch` image, running as non-root
   with a read-only filesystem
 
-## Quick start
+## Install
+
+**Prebuilt binary** (Linux x86_64/aarch64 static musl, macOS x86_64/arm64) from
+[Releases](https://github.com/extimsu/ghost-proxy/releases/latest):
 
 ```sh
+v=v0.1.0 t=x86_64-unknown-linux-musl   # or aarch64-unknown-linux-musl, aarch64-apple-darwin, x86_64-apple-darwin
+curl -LO "https://github.com/extimsu/ghost-proxy/releases/download/$v/ghost-proxy-$v-$t.tar.gz"
+gh attestation verify "ghost-proxy-$v-$t.tar.gz" -R extimsu/ghost-proxy   # optional: check build provenance
+tar xzf "ghost-proxy-$v-$t.tar.gz" && "./ghost-proxy-$v-$t/ghost-proxy" --version
+```
+
+Checksums for every archive are in `SHA256SUMS` on the release page.
+
+**Container image** (linux/amd64, linux/arm64):
+
+```sh
+docker run --rm -e GHOST_AUTH="me:$(openssl rand -hex 16)" -p 127.0.0.1:8080:8080 ghcr.io/extimsu/ghost-proxy
+```
+
+**From source:** `cargo install --locked --git https://github.com/extimsu/ghost-proxy` (Rust 1.85+).
+
+## Quick start (Docker Compose, from a checkout)
+
+```sh
+echo "GHOST_AUTH=me:$(openssl rand -hex 16)" > .env   # user:password, read by Compose
 docker compose up -d --build
-curl -x http://127.0.0.1:8080 https://example.com        # HTTP proxy
-curl -x socks5h://127.0.0.1:1080 https://example.com     # SOCKS5 proxy
+. ./.env
+curl -x "http://$GHOST_AUTH@127.0.0.1:8080" https://example.com        # HTTP proxy
+curl -x "socks5h://$GHOST_AUTH@127.0.0.1:1080" https://example.com     # SOCKS5 proxy
 ```
 
 By default both ports listen on `127.0.0.1` only. Read
@@ -32,19 +65,32 @@ network.
 | Look up a flag, URL format, timeout or error code | [Reference](docs/reference.md) |
 | Understand how it works and how it differs from gost | [Explanation](docs/explanation.md) |
 
-## Build and test without Docker
+## Development
 
 ```sh
-cargo test
+cargo fmt --check && cargo clippy --all-targets -- -D warnings
+cargo test                 # add --no-default-features to test the build without TLS
 cargo build --release      # binary at target/release/ghost-proxy
-./target/release/ghost-proxy --help
+cargo build --release --no-default-features   # same, without TLS: ~0.6 MB instead of ~1.8 MB
+GHOST_AUTH=me:a-long-password ./target/release/ghost-proxy -L :8080
 ```
 
 ## Status
 
-Ghost-Proxy covers the commonly used part of gost. Encrypted transports (TLS, WebSocket, QUIC,
+Ghost-Proxy covers the commonly used part of gost. Transports other than TLS (WebSocket, QUIC,
 KCP, SSH), UDP, reverse forwarding, YAML config files and the web API are **not** implemented.
 See [Unsupported gost features](docs/reference.md#unsupported-gost-features).
+
+Changes are listed in [CHANGELOG.md](CHANGELOG.md). To report a vulnerability, see
+[SECURITY.md](SECURITY.md).
+
+## Releasing
+
+1. Move the `Unreleased` notes in `CHANGELOG.md` under a new `## [x.y.z] - date` heading and set
+   `version = "x.y.z"` in `Cargo.toml` (run `cargo check` to update `Cargo.lock`).
+2. Commit, then `git tag -a vx.y.z -m vx.y.z && git push origin main vx.y.z`.
+3. The [Release workflow](.github/workflows/release.yml) builds the binaries, publishes the
+   GitHub release with notes from the changelog, and pushes `ghcr.io/extimsu/ghost-proxy:x.y.z`.
 
 ## License
 

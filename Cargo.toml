@@ -2,6 +2,13 @@
 name = "ghost-proxy"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.85"
+description = "Small, fast HTTP / SOCKS5 / TLS proxy and TCP tunnel with a gost-compatible command line"
+license = "MIT"
+repository = "https://github.com/extimsu/ghost-proxy"
+readme = "README.md"
+keywords = ["proxy", "socks5", "http-proxy", "tunnel", "tls"]
+categories = ["command-line-utilities", "network-programming"]
 
 [dependencies]
 socket2 = { version = "0.6", features = ["all"] }

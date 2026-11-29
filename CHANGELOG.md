@@ -1,0 +1,39 @@
+# Changelog
+
+All notable changes to this project are documented here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
+[Semantic Versioning](https://semver.org/).
+
+## [Unreleased]
+
+## [0.1.0] - 2026-11-29
+
+First release.
+
+### Added
+
+- HTTP proxy (`CONNECT` and plain HTTP), SOCKS5 proxy (`CONNECT`), and `auto` mode, which serves
+  both on one port.
+- TCP port forwarding: `-L tcp://:2222/10.0.0.5:22`.
+- Proxy chains through any number of HTTP, SOCKS5 or TLS hops (`-F`).
+- TLS 1.3 listeners `https://` and `socks5+tls://` (`?certFile=…&keyFile=…`), and TLS chain hops
+  with certificate verification against `caFile=` or the bundled Mozilla roots.
+- `tls` cargo feature, on by default. `--no-default-features` builds a ~0.6 MB binary without TLS.
+- `GHOST_AUTH=user:password` environment variable, so credentials stay out of `ps`.
+- Multi-arch release binaries (Linux musl x86_64/aarch64, macOS x86_64/arm64) with SHA-256 sums
+  and signed build provenance. Container image `ghcr.io/extimsu/ghost-proxy` on a `scratch` base.
+
+### Security
+
+- Authentication is mandatory on every proxy listener. The password must be at least 12 bytes,
+  and credentials are compared in constant time.
+- Brute-force lockout: 5 wrong attempts from one IP (IPv6 /64) block it for 60 s.
+- Plain-HTTP request heads with bare CR, NUL, other control characters or obs-fold lines are
+  rejected (request smuggling).
+- Resource limits: 4096 concurrent connections, 128 unfinished handshakes per client IP,
+  30 s handshake timeout, 16 KiB request head.
+- TCP keepalive (plus `TCP_USER_TIMEOUT` on Linux) closes connections to vanished peers.
+- The container runs as `nobody` on a read-only root filesystem with all capabilities dropped.
+
+[Unreleased]: https://github.com/extimsu/ghost-proxy/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/extimsu/ghost-proxy/releases/tag/v0.1.0
