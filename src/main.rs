@@ -5,10 +5,12 @@ mod client;
 mod forward;
 mod limits;
 mod metrics;
+mod mux;
 mod node;
 mod rules;
 mod server;
 mod tls;
+mod ws;
 
 pub use client::*;
 pub use forward::*;
@@ -56,6 +58,12 @@ Listen nodes (-L):
                                                 back here and go to target
   tcp://:8000-8010/host:9000-9010               a port range (up to 1024) maps port by port
 
+Transports (proxy listeners and chain nodes): scheme+transport, e.g. socks5+wss://
+  tls                      TLS 1.3 (https:// = http+tls://)
+  ws, wss                  WebSocket, plain or over TLS; path=/ws (default), host= (-F only)
+  mws, mwss                WebSocket with smux multiplexing: one connection for many tunnels
+  A bare ws:// (wss, mws, mwss) is auto on -L and http on -F, as in gost.
+
 Listener parameters (?k=v&...):
   authFile=FILE            more users, one \"user password\" per line
   bypass=RULES             destinations clients may not reach; ~RULES: only these
@@ -82,6 +90,7 @@ Chain node parameters:
   bypass=RULES                 targets that go around this hop and the ones after it
 
   -metrics [host]:port         Prometheus metrics at http://host:port/metrics
+  A -F node without a scheme speaks HTTP.
 
 Examples:
   GHOST_AUTH=alice:correct-horse-battery ghost-proxy -L :8080
@@ -251,8 +260,16 @@ async fn main() {
     let mut listen = expanded;
     let targets_ok = |n: &Node| !n.targets.is_empty() && n.targets.iter().all(|t| split_host_port(t).is_some());
     for n in &mut listen {
+        if n.transport != Transport::Tcp && !["auto", "http", "socks5"].contains(&n.scheme.as_str()) {
+            die(&format!(
+                "{}://: WebSocket transports carry http, socks5 or auto only",
+                n.name()
+            ));
+        }
         let mut allowed: Vec<&str> = match (n.scheme.as_str(), n.tls) {
-            ("auto", true) => die("auto mode cannot use TLS: use https:// or socks5+tls://"),
+            ("auto", true) if n.transport == Transport::Tcp => {
+                die("auto mode cannot use TLS: use https://, socks5+tls:// or wss://")
+            }
             ("auto" | "http" | "socks5", _) => {
                 if n.users.is_empty() {
                     n.users.extend(env_auth.clone());
@@ -287,6 +304,9 @@ async fn main() {
         if n.scheme == "auto" || n.scheme == "socks5" {
             allowed.extend(SOCKS_PARAMS);
         }
+        if n.transport != Transport::Tcp {
+            allowed.push("path");
+        }
         check_params(n, &allowed, &format!("{}:// listeners", n.name()));
         // UDP is relayed directly; gost's UDP over a TCP chain is not implemented
         if !chain.is_empty() && (n.scheme == "udp" || n.udp) {
@@ -303,10 +323,17 @@ async fn main() {
         if n.ports.is_some() || n.target.is_some() {
             die("chain nodes take no port range or /target");
         }
+        if n.scheme == "auto" {
+            n.scheme = "http".into(); // as gost: a chain node without a protocol speaks HTTP
+        }
         if !["http", "socks5"].contains(&n.scheme.as_str()) {
             die(&format!("unsupported chain scheme {}", n.name()));
         }
-        check_params(n, CHAIN_PARAMS, "chain nodes");
+        let mut allowed = CHAIN_PARAMS.to_vec();
+        if n.transport != Transport::Tcp {
+            allowed.extend(["path", "host"]);
+        }
+        check_params(n, &allowed, "chain nodes");
         if n.tls {
             tls::setup_client(n).unwrap_or_else(|e| die(&e));
         }

@@ -115,6 +115,7 @@ impl Hop {
                 addr: a.clone(),
                 addrs: vec![a.clone()],
                 stats: Default::default(),
+                mux: Default::default(),
                 ..n.clone()
             })
             .collect();
@@ -216,12 +217,10 @@ async fn dial_once(
     cmd: u8,
 ) -> Result<(Stream, String), (Option<usize>, io::Error)> {
     let node = |i: usize| &chain[i].nodes[picks[i]];
-    let mut s: Stream = Box::new(connect(&node(0).addr).await.map_err(|e| (Some(0), e))?);
+    let mut prev: Option<Stream> = None;
     for i in 0..chain.len() {
         let n = node(i);
-        if let Some(cfg) = &n.client_tls {
-            s = tls::connect(cfg, n, s).await.map_err(|e| (Some(i), e))?;
-        }
+        let mut s = hop_transport(n, prev.take()).await.map_err(|e| (Some(i), e))?;
         let last = i + 1 == chain.len();
         let next = if last { target } else { &node(i + 1).addr };
         let res = match n.scheme.as_str() {
@@ -230,7 +229,7 @@ async fn dial_once(
         };
         match res {
             Ok(bound) if last => return Ok((s, bound)),
-            Ok(_) => continue,
+            Ok(_) => prev = Some(s),
             Err(e) => {
                 // ConnectionRefused: the hop answered, but could not reach `next`.
                 let blame = match (is_denied(&e), e.kind() == io::ErrorKind::ConnectionRefused) {
@@ -243,6 +242,29 @@ async fn dial_once(
         }
     }
     unreachable!("the last hop returns")
+}
+
+/// The connection to a hop's node, ready for its proxy protocol: TCP (or the tunnel through the
+/// previous hops), then TLS, then WebSocket and smux as its scheme says.
+async fn hop_transport(n: &Node, prev: Option<Stream>) -> io::Result<Stream> {
+    let wrap = |s: Stream| async move {
+        let s = match &n.client_tls {
+            Some(cfg) => tls::connect(cfg, n, s).await?,
+            None => s,
+        };
+        match n.transport {
+            Transport::Tcp => Ok(s),
+            _ => ws::connect(s, n.ws_host.as_deref().unwrap_or(&n.addr), &n.ws_path).await,
+        }
+    };
+    let tcp = || async { Ok::<Stream, io::Error>(Box::new(connect(&n.addr).await?)) };
+    Ok(match (n.transport, prev) {
+        // the first hop's session is kept and shared; one through earlier hops is not
+        (Transport::Mws, None) => Box::new(n.mux.stream(|| async { wrap(tcp().await?).await }).await?),
+        (Transport::Mws, Some(p)) => Box::new(crate::mux::Session::new(wrap(p).await?, true).open().await?),
+        (_, None) => wrap(tcp().await?).await?,
+        (_, Some(p)) => wrap(p).await?,
+    })
 }
 
 /// The hop answered but could not (or would not) open the connection to `target`.

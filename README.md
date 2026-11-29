@@ -15,6 +15,8 @@ A small, fast HTTP and SOCKS5 proxy, TLS proxy and TCP tunnel written in Rust. I
   `bypass=` and `admission=` rules control destinations and client addresses; mutual TLS
 - **TLS 1.3:** `https://` and `socks5+tls://` listeners and chain hops, so credentials and traffic
   are encrypted between proxies
+- **WebSocket transports:** `ws`, `wss` and multiplexed `mws` / `mwss`, compatible with gost, to
+  pass firewalls and CDNs that allow only web traffic
 - **Auto mode:** HTTP and SOCKS5 on the same port
 - **Port forwarding:** TCP and UDP (`-L tcp://:2222/10.0.0.5:22`, `udp://`), port ranges, and
   remote forwarding (`rtcp://`) to expose a service behind NAT through a server
@@ -82,8 +84,8 @@ GHOST_AUTH=me:a-long-password ./target/release/ghost-proxy -L :8080
 
 ## Status
 
-Ghost-Proxy covers the commonly used part of gost. Transports other than TLS (WebSocket, QUIC,
-KCP, SSH), UDP through a chain, YAML config files and the web API are **not** implemented.
+Ghost-Proxy covers the commonly used part of gost. Transports other than TLS and WebSocket
+(QUIC, KCP, SSH, HTTP/2), UDP through a chain, YAML config files and the web API are **not** implemented.
 See [Unsupported gost features](docs/reference.md#unsupported-gost-features).
 
 Changes are listed in [CHANGELOG.md](CHANGELOG.md). To report a vulnerability, see

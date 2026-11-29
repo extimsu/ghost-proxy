@@ -29,6 +29,7 @@ All notable changes to this project are documented here. The format follows
   error instead of being ignored.
 - SOCKS5 BIND and UDP ASSOCIATE without `bind=true` / `udp=true` are answered `0x02` (not
   allowed) instead of `0x07`.
+- A `-F` node without a scheme speaks HTTP, as in gost, instead of being an error.
 
 ### Added
 
@@ -55,6 +56,9 @@ All notable changes to this project are documented here. The format follows
 - Port ranges on listeners (`tcp://:8000-8009/host:9000-9009`), up to 1024 ports.
 - Several `tcp://` and `udp://` targets (`/a:22,b:22`) with `strategy=`, `maxFails=` and
   `failTimeout=`.
+- WebSocket transports `ws`, `wss`, and `mws` / `mwss` (smux v1 multiplexing) for listeners and
+  chain nodes, with `path=` and `host=`. Any proxy protocol runs over them (`socks5+wss://`), and
+  they interoperate with gost.
 - Unit tests for parsing, auth, lockout, both protocols in each direction and TLS, plus
   tests that run the compiled binary.
 

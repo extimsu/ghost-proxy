@@ -6,6 +6,7 @@
 - [Chain schemes](#chain-schemes)
 - [Protocol behaviour](#protocol-behaviour)
 - [Limits and timeouts](#limits-and-timeouts)
+- [Transports](#transports)
 - [Logging](#logging)
 - [Exit codes and signals](#exit-codes-and-signals)
 - [Docker image](#docker-image)
@@ -46,7 +47,7 @@ shorter than 12 bytes.
 
 | Part | Rules |
 |---|---|
-| `scheme` | Case-insensitive. Defaults to `auto` when omitted. |
+| `scheme` | Case-insensitive. Defaults to `auto` on `-L` and `http` on `-F` when omitted. A protocol and a [transport](#transports) joined with `+`, such as `socks5+wss`. |
 | `user:pass@` | Required on proxy listeners unless `GHOST_AUTH` is set; optional on `-F` chain nodes. Splits at the **last** `@`, then at the **first** `:`, so `pass` may contain `:` and `@` but `user` may not contain `:`. Each part is at most 255 bytes. Not URL-decoded: `%40` stays `%40`. `user@` with no colon means an empty password, which listeners reject. |
 | `host` | Hostname, IPv4 address, or IPv6 address in brackets (`[::1]`). Empty means `0.0.0.0` (all IPv4 interfaces). On `-F`, a comma-separated list `host1:port,host2:port` makes one hop of several interchangeable nodes. They share the scheme, credentials and parameters. |
 | `port` | Required, 0–65535. On a listener, a range `lo-hi` (at most 1024 ports) starts one listener per port. They share the parameters and limits, and each has its own metrics. |
@@ -67,6 +68,8 @@ Examples:
 | `rtcp://:8022/127.0.0.1:22` | (with `-F socks5://…`) Port 8022 on the last hop reaches local port 22 |
 | `https://:8443?certFile=/tls/cert.pem&keyFile=/tls/key.pem` | HTTP proxy over TLS 1.3 |
 | `https://alice:pw@vps.example.com:8443?caFile=/tls/cert.pem` | (`-F`) TLS hop to a server with a self-signed certificate |
+| `mwss://:443?certFile=…&keyFile=…&path=/api` | HTTP + SOCKS5 over multiplexed WebSocket over TLS on `/api` |
+| `socks5+wss://alice:pw@cdn.example.com:443?path=/api` | (`-F`) SOCKS5 hop over WebSocket over TLS, for example behind a CDN or nginx |
 | `http://:8080?authFile=/etc/ghost/users&bypass=private` | HTTP proxy for several users that cannot reach private networks |
 
 ## Parameters
@@ -84,6 +87,8 @@ Examples:
 | `climiter=N` | proxy and `tcp` listeners | At most `N` connections at once on this listener. Further clients are closed at once. |
 | `udp=true` | `socks5` and `auto` listeners | Allow SOCKS5 UDP ASSOCIATE. Datagrams go directly to their destination, under the same [destination policy](#destination-policy). Cannot be combined with `-F`. |
 | `bind=true` | `socks5` and `auto` listeners | Allow SOCKS5 BIND, which `rtcp://` clients use to open a port on this server. See [BIND](#bind-and-rtcp). |
+| `path=/PATH` | `ws`, `wss`, `mws`, `mwss` listeners and chain nodes | The HTTP path of the WebSocket endpoint (default `/ws`, as in gost). A listener answers `404` on any other path. Also `ws.path`. |
+| `host=NAME` | `ws` and `mws` chain nodes | The `Host` header of the WebSocket request (default: the node's `host:port`). The TLS server name stays the node's host. Also `ws.host`. |
 | `ttl=DURATION` | `udp` listeners | A client's session ends after this long without a datagram either way (default `60s`). |
 | `strategy=round\|random\|fifo` | chain nodes, `tcp` and `udp` listeners | Which node of the hop a connection uses. `round` (default, also `rr`): each in turn. `random` (`rand`). `fifo` (`ha`): the first available one, so the others are standbys. Unavailable nodes are skipped. If every node is unavailable, all are tried anyway. |
 | `maxFails=N` | chain nodes, `tcp` and `udp` listeners | Failures in a row (default `1`) after which a node is unavailable. |
@@ -141,6 +146,10 @@ failed login. `tcp://` listeners have no destination policy: the administrator c
 | `udp` | Relays datagrams to the target. Each client address gets its own socket to the target, and its session ends after `ttl` without traffic. Directly only: `-F` is an error. No authentication. |
 | `rtcp` | Remote port forwarding. Asks the last `-F` hop, which must be `socks5` with `bind=true`, to listen on `host:port`. Each connection there comes back through the chain and is connected to the target. `host` must be an IP address (`:8022` means `0.0.0.0:8022`). Keeps 4 waiting BIND requests open and reconnects with backoff (1 s to 30 s) when the chain fails. |
 
+Every proxy scheme (`auto`, `http`, `socks5`) also runs over each [transport](#transports):
+`socks5+ws://`, `http+mwss://`, and so on. A bare `ws://`, `wss://`, `mws://` or `mwss://`
+listener is `auto`.
+
 TLS schemes need the `tls` cargo feature, which is on by default. A binary built with
 `--no-default-features` exits with code `2` and `built without TLS support` if a node uses one.
 
@@ -152,8 +161,39 @@ TLS schemes need the `tls` cargo feature, which is on by default. A binary built
 | `socks5`, `socks` | SOCKS5 CONNECT, with username/password auth (RFC 1929) when credentials are set, otherwise no auth. |
 | `https`, `http+tls`, `socks5+tls` | TLS 1.3 or 1.2 handshake with the hop first, then the same as above. The certificate must match the host name in the node and chain to `caFile` or, without it, to the bundled Mozilla root CAs. There is no option to skip verification. |
 
+A bare `ws://`, `wss://`, `mws://` or `mwss://` chain node, and one with no scheme at all, speaks
+`http`, as in gost. `socks5+ws://` and the like speak SOCKS5 over that transport.
+
 Hostnames are passed to the hop unresolved, so the last hop does the DNS lookup for the
 destination.
+
+## Transports
+
+What carries the proxy protocol between a client and a listener, or between hops. They interoperate
+with gost's transports of the same name.
+
+| Transport | On the wire |
+|---|---|
+| (none) | TCP |
+| `tls` | TLS 1.3 (listeners) or 1.3/1.2 (chain nodes) over TCP |
+| `ws` | An HTTP/1.1 `Upgrade: websocket` request on `path=` (default `/ws`), then the byte stream in binary WebSocket messages (RFC 6455). The client masks its frames, as the RFC requires. No extensions (compression) |
+| `wss` | `ws` over TLS. Listeners offer ALPN `http/1.1` |
+| `mws`, `mwss` | `ws` / `wss` carrying smux protocol version 1, gost's default multiplexer. Each proxy connection is a stream, so many tunnels share one TCP connection and one TLS handshake |
+
+WebSocket makes the proxy look like an ordinary web application, so it passes through HTTP reverse
+proxies, CDNs and firewalls that allow only web traffic. Put nginx or a CDN in front of a `ws://`
+listener and terminate TLS there, or use `wss://` end to end.
+
+Multiplexing details:
+
+- A chain node keeps one session for all connections through it. A new session is opened when
+  the old one fails, so failover still works.
+- Each stream on a listener is a separate client for authentication, the handshake timeout,
+  per-IP handshake limits and metrics. A session holds at most 1024 streams. Every stream also
+  counts toward the global 4096-connection limit. `climiter=` counts TCP connections, not streams.
+- A NOP frame is sent every 10 s. A session that hears nothing for 30 s is closed.
+- smux v1 has no per-stream flow control. If one stream's receiver stops reading, the whole
+  session waits for it, as with gost.
 
 ### Failover
 
@@ -322,7 +362,7 @@ Accepted by go-gost but **not** by Ghost-Proxy:
 
 | Area | Missing |
 |---|---|
-| Transports | WebSocket (ws/wss/mws), HTTP/2, gRPC, QUIC, KCP, SSH, obfs, PHT, ICMP |
+| Transports | HTTP/2, gRPC, QUIC, KCP, SSH, obfs, PHT, ICMP, yamux and smux v2, WebSocket compression and custom `header=` |
 | Proxy protocols | relay, Shadowsocks, SNI, SOCKS4/4a, HTTP/3, DNS proxy |
 | Forwarding | `rudp` (reverse UDP), UDP through a `-F` chain (gost's UDP-over-TCP), gost's multiplexed BIND extension |
 | Networking | TUN/TAP, transparent proxy (redirect/tproxy), multiplexing |

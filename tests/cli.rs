@@ -288,6 +288,18 @@ fn parameters_are_checked_where_they_are_used() {
         (&["-L", "tcp://:1/h"], "tcp:// listener needs a /host:port target"),
         (&["-L", "tcp://:1-2000/h:1"], "larger than 1024"),
         (&["-L", ":1", "-F", "socks5://h:1-2"], "chain nodes take no port range"),
+        (
+            &["-L", "tcp+ws://:1/h:1"],
+            "WebSocket transports carry http, socks5 or auto only",
+        ),
+        (&["-L", "ws://:1?host=x"], "host= is not valid on ws:// listeners"),
+        (&["-L", "http://:1?path=/x"], "path= is not valid on http:// listeners"),
+        (
+            &["-L", ":1", "-F", "socks5://h:1?path=/x"],
+            "path= is not valid on chain nodes",
+        ),
+        (&["-L", "socks5+quic://:1"], "unknown transport \"quic\""),
+        (&["-L", "tls://:1"], "unsupported listener scheme tls"),
     ] {
         fails_with(args, Some(AUTH), msg);
     }

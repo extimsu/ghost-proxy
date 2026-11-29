@@ -2513,6 +2513,626 @@ async fn udp_forward_admission() {
     assert_eq!(n.stats.dropped.load(Relaxed), 1);
 }
 
+// ---------- WebSocket and multiplexing transports ----------
+
+#[tokio::test]
+async fn listeners_speak_only_their_own_protocol() {
+    let _l = LOOPBACK.read().await;
+    let http = spawn("http://u:password-123@:0", &[]).await;
+    let mut s = TcpStream::connect(&http).await.unwrap();
+    s.write_all(b"\x05\x01\x02\r\n\r\n").await.unwrap();
+    assert!(
+        read_head(&mut s).await.starts_with("HTTP/1.1 400"),
+        "SOCKS5 bytes to an HTTP listener"
+    );
+    let socks = spawn("socks5://u:password-123@:0", &[]).await;
+    let mut s = TcpStream::connect(&socks).await.unwrap();
+    s.write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n").await.unwrap();
+    let mut out = Vec::new();
+    let _ = within(s.read_to_end(&mut out)).await; // closed, or reset over the unread request
+    assert!(out.is_empty(), "HTTP to a SOCKS5 listener: {out:?}");
+}
+
+#[test]
+fn sha1_and_websocket_accept_key() {
+    let hex = |b: [u8; 20]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+    assert_eq!(hex(ws::sha1(b"")), "da39a3ee5e6b4b0d3255bfef95601890afd80709");
+    assert_eq!(hex(ws::sha1(b"abc")), "a9993e364706816aba3e25717850c26c9cd0d89d");
+    // 56 bytes: the padding needs a second block
+    let two_blocks = b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+    assert_eq!(hex(ws::sha1(two_blocks)), "84983e441c3bd26ebaae4aa1f95129e5e54670f1");
+    assert_eq!(hex(ws::sha1(&[b'a'; 1000])), "291e9a6c66994949b57ba5e650361e98fc36b1ba");
+    // RFC 6455 section 1.3
+    assert_eq!(
+        ws::accept_key("dGhlIHNhbXBsZSBub25jZQ=="),
+        "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+    );
+    assert_ne!(ws::random_bytes::<16>(), ws::random_bytes::<16>());
+}
+
+fn ws_pair() -> (ws::WsStream, ws::WsStream) {
+    let (a, b) = duplex(1 << 20);
+    (
+        ws::WsStream::new(Box::new(a), true),
+        ws::WsStream::new(Box::new(b), false),
+    )
+}
+
+#[tokio::test]
+async fn websocket_frames_carry_bytes_both_ways_at_every_length() {
+    let (mut c, mut s) = ws_pair();
+    for len in [0usize, 1, 125, 126, 127, 65535, 65536, 200_000] {
+        let data: Vec<u8> = (0..len).map(|i| (i * 7 % 251) as u8).collect();
+        for client_sends in [true, false] {
+            let (from, to) = if client_sends {
+                (&mut c, &mut s)
+            } else {
+                (&mut s, &mut c)
+            };
+            from.write_all(&data).await.unwrap();
+            from.flush().await.unwrap();
+            let mut got = vec![0u8; len];
+            within(to.read_exact(&mut got)).await.unwrap();
+            assert!(got == data, "{len} bytes");
+        }
+    }
+}
+
+/// A raw frame: FIN + opcode, optional mask, payload.
+fn raw_frame(op: u8, mask: Option<[u8; 4]>, payload: &[u8]) -> Vec<u8> {
+    let mut f = vec![0x80 | op];
+    let m = if mask.is_some() { 0x80 } else { 0 };
+    match payload.len() {
+        n @ 0..=125 => f.push(m | n as u8),
+        n @ 126..=0xffff => {
+            f.push(m | 126);
+            f.extend((n as u16).to_be_bytes());
+        }
+        n => {
+            f.push(m | 127);
+            f.extend((n as u64).to_be_bytes());
+        }
+    }
+    match mask {
+        Some(k) => {
+            f.extend(k);
+            f.extend(payload.iter().enumerate().map(|(i, b)| b ^ k[i % 4]));
+        }
+        None => f.extend(payload),
+    }
+    f
+}
+
+#[tokio::test]
+async fn websocket_server_reads_masked_fragments_answers_pings_and_closes() {
+    let (mut peer, b) = duplex(1 << 16);
+    let mut s = ws::WsStream::new(Box::new(b), false);
+    let k = Some([1, 2, 3, 4]);
+    let mut input = raw_frame(2, k, b"hello ");
+    input[0] &= 0x7f; // not FIN: a continuation follows
+    input.extend(raw_frame(9, k, b"are you there"));
+    input.extend(raw_frame(0, k, b"world"));
+    input.extend(raw_frame(10, k, b"unsolicited pong"));
+    input.extend(raw_frame(1, k, b"!")); // text frames are data too
+    input.extend(raw_frame(8, k, &1000u16.to_be_bytes()));
+    // dribble it in a byte at a time: frames can arrive in any pieces
+    tokio::spawn(async move {
+        for b in input {
+            peer.write_all(&[b]).await.unwrap();
+            tokio::task::yield_now().await;
+        }
+        let mut answer = vec![0u8; 2 + 13 + 2 + 2];
+        peer.read_exact(&mut answer).await.unwrap();
+        answer
+    });
+    let mut got = Vec::new();
+    within(s.read_to_end(&mut got)).await.unwrap();
+    assert_eq!(got, b"hello world!");
+}
+
+#[tokio::test]
+async fn websocket_replies_to_ping_with_pong_and_to_close_with_close() {
+    let (mut peer, b) = duplex(1 << 16);
+    let mut s = ws::WsStream::new(Box::new(b), false);
+    let k = Some([9, 8, 7, 6]);
+    let mut input = raw_frame(9, k, b"ping!");
+    input.extend(raw_frame(8, k, &1001u16.to_be_bytes()));
+    peer.write_all(&input).await.unwrap();
+    let mut got = Vec::new();
+    within(s.read_to_end(&mut got)).await.unwrap();
+    assert!(got.is_empty());
+    let mut answer = vec![0u8; 2 + 5 + 2 + 2];
+    within(peer.read_exact(&mut answer)).await.unwrap();
+    assert_eq!(
+        answer,
+        [
+            raw_frame(10, None, b"ping!"),
+            raw_frame(8, None, &1001u16.to_be_bytes())
+        ]
+        .concat()
+    );
+    // a ping is answered while the stream waits for data, even if nobody writes to it; a control
+    // payload that arrives in pieces does not swallow the frame after it
+    let (mut peer, b) = duplex(1 << 16);
+    let mut s = ws::WsStream::new(Box::new(b), false);
+    let reader = tokio::spawn(async move {
+        let mut b = [0u8; 4];
+        s.read_exact(&mut b).await.map(|_| b)
+    });
+    let ping = raw_frame(9, k, b"split ping");
+    peer.write_all(&ping[..9]).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    peer.write_all(&[&ping[9..], &raw_frame(2, k, b"data")[..]].concat())
+        .await
+        .unwrap();
+    let mut pong = vec![0u8; 2 + 10];
+    within(peer.read_exact(&mut pong)).await.unwrap();
+    assert_eq!(pong, raw_frame(10, None, b"split ping"));
+    assert_eq!(&within(reader).await.unwrap().unwrap(), b"data");
+    // flush writes out what a full connection held back
+    let (mut peer, b) = duplex(64);
+    let mut c = ws::WsStream::new(Box::new(b), true);
+    let reader = tokio::spawn(async move {
+        let mut got = vec![0u8; 4 + 4 + 1000];
+        peer.read_exact(&mut got).await.map(|_| got)
+    });
+    c.write_all(&[7u8; 1000]).await.unwrap();
+    c.flush().await.unwrap();
+    let got = within(reader).await.unwrap().unwrap();
+    assert_eq!(got[..2], [0x82, 0x80 | 126]);
+    drop(c);
+    // our own shutdown sends a close frame (and only one)
+    let (mut peer, b) = duplex(1 << 16);
+    let mut c = ws::WsStream::new(Box::new(b), true);
+    c.shutdown().await.unwrap();
+    let mut out = Vec::new();
+    within(peer.read_to_end(&mut out)).await.unwrap();
+    assert_eq!(
+        (out.len(), out[0], out[1]),
+        (2 + 4 + 2, 0x88, 0x82),
+        "masked close from the client"
+    );
+}
+
+#[tokio::test]
+async fn websocket_rejects_protocol_violations() {
+    for (client_side, frame, msg) in [
+        (false, raw_frame(2, None, b"x"), "masking"),        // the client must mask
+        (true, raw_frame(2, Some([1; 4]), b"x"), "masking"), // the server must not
+        (
+            false,
+            [&[0xc2u8][..], &raw_frame(2, Some([1; 4]), b"x")[1..]].concat(),
+            "reserved bits",
+        ),
+        (false, raw_frame(3, Some([1; 4]), b"x"), "opcode 3"),
+        (false, raw_frame(9, Some([1; 4]), &[0; 126]), "opcode 9"), // control frames are short
+        (
+            false,
+            [&[0x09u8][..], &raw_frame(9, Some([1; 4]), b"x")[1..]].concat(),
+            "opcode 9",
+        ), // and not fragmented
+    ] {
+        let (mut peer, b) = duplex(1 << 16);
+        let mut s = ws::WsStream::new(Box::new(b), client_side);
+        peer.write_all(&frame).await.unwrap();
+        let mut buf = [0u8; 8];
+        let e = within(s.read(&mut buf)).await.unwrap_err();
+        assert!(e.to_string().contains(msg), "{e}");
+    }
+    // EOF inside a frame is an error; between frames it is the end of the stream
+    let (mut peer, b) = duplex(1 << 16);
+    let mut s = ws::WsStream::new(Box::new(b), false);
+    peer.write_all(&raw_frame(2, Some([1; 4]), b"abcdef")[..8])
+        .await
+        .unwrap();
+    drop(peer);
+    let mut out = Vec::new();
+    assert_eq!(
+        within(s.read_to_end(&mut out)).await.unwrap_err().kind(),
+        io::ErrorKind::UnexpectedEof
+    );
+}
+
+async fn ws_handshake(request: &str, path: &str) -> (io::Result<()>, String) {
+    let (mut peer, b) = duplex(1 << 16);
+    peer.write_all(request.as_bytes()).await.unwrap();
+    let res = within(ws::accept(Box::new(b), path)).await.map(drop);
+    let mut head = vec![0u8; 512];
+    let n = within(peer.read(&mut head)).await.unwrap();
+    (res, String::from_utf8_lossy(&head[..n]).into_owned())
+}
+
+#[tokio::test]
+async fn websocket_server_handshake() {
+    let good = "GET /ws?x=1 HTTP/1.1\r\nHost: h\r\nUpgrade: WebSocket\r\nConnection: keep-alive, Upgrade\r\n\
+                Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
+    let (res, head) = ws_handshake(good, "/ws").await;
+    res.unwrap();
+    assert_eq!(
+        head,
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+         Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n"
+    );
+    for (req, path, status) in [
+        (good.to_string(), "/other", "404"),
+        (good.replacen("GET", "POST", 1), "/ws", "404"),
+        (good.replace("Upgrade: WebSocket\r\n", ""), "/ws", "400"),
+        (good.replace("keep-alive, Upgrade", "keep-alive"), "/ws", "400"),
+        (good.replace("Version: 13", "Version: 8"), "/ws", "400"),
+        (
+            good.replace("Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n", ""),
+            "/ws",
+            "400",
+        ),
+    ] {
+        let (res, head) = ws_handshake(&req, path).await;
+        assert!(
+            res.is_err() && head.starts_with(&format!("HTTP/1.1 {status} ")),
+            "{req:?}: {head}"
+        );
+    }
+    let (mut peer, b) = duplex(1 << 16);
+    peer.write_all(&[b'a'; MAX_HEAD as usize + 1]).await.unwrap();
+    assert!(
+        within(ws::accept(Box::new(b), "/ws"))
+            .await
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("too large")
+    );
+}
+
+#[tokio::test]
+async fn websocket_client_handshake_checks_the_answer() {
+    for (answer, ok) in [("101", true), ("200", false), ("101-badkey", false)] {
+        let (mut peer, b) = duplex(1 << 16);
+        let server = tokio::spawn(async move {
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(peer.read_u8().await.unwrap());
+            }
+            let head = String::from_utf8(head).unwrap();
+            let key = head
+                .lines()
+                .find_map(|l| l.strip_prefix("Sec-WebSocket-Key: "))
+                .unwrap();
+            let accept = if answer == "101-badkey" {
+                "x".to_string()
+            } else {
+                ws::accept_key(key)
+            };
+            let status = if answer == "200" {
+                "200 OK"
+            } else {
+                "101 Switching Protocols"
+            };
+            peer.write_all(format!("HTTP/1.1 {status}\r\nSec-WebSocket-Accept: {accept}\r\n\r\n").as_bytes())
+                .await
+                .unwrap();
+            (head, peer)
+        });
+        let res = within(ws::connect(Box::new(b), "example.com:443", "/tunnel")).await;
+        let (head, _peer) = server.await.unwrap();
+        assert!(
+            head.starts_with("GET /tunnel HTTP/1.1\r\nHost: example.com:443\r\nUpgrade: websocket\r\n"),
+            "{head}"
+        );
+        assert_eq!(res.is_ok(), ok, "{answer}");
+    }
+}
+
+fn mux_pair() -> (Arc<mux::Session>, Arc<mux::Session>) {
+    let (a, b) = duplex(1 << 20);
+    (
+        mux::Session::new(Box::new(a), true),
+        mux::Session::new(Box::new(b), false),
+    )
+}
+
+#[tokio::test]
+async fn mux_streams_are_independent_and_end_with_fin() {
+    let (client, server) = mux_pair();
+    let echo = tokio::spawn(async move {
+        while let Some(mut s) = server.accept().await {
+            tokio::spawn(async move {
+                let mut data = Vec::new();
+                s.read_to_end(&mut data).await.unwrap();
+                s.write_all(&data).await.unwrap();
+                s.shutdown().await.unwrap();
+            });
+        }
+    });
+    let mut jobs = Vec::new();
+    for i in 0..8u8 {
+        let client = client.clone();
+        jobs.push(tokio::spawn(async move {
+            let mut s = client.open().await.unwrap();
+            let data: Vec<u8> = (0..300_000).map(|j| (j as u8) ^ i).collect();
+            s.write_all(&data).await.unwrap();
+            s.shutdown().await.unwrap();
+            let mut back = Vec::new();
+            s.read_to_end(&mut back).await.unwrap();
+            assert!(back == data, "stream {i}");
+        }));
+    }
+    for j in jobs {
+        within(j).await.unwrap();
+    }
+    assert!(!client.is_closed());
+    drop(client);
+    echo.abort();
+}
+
+/// Raw smux v1 frame.
+fn smux(cmd: u8, sid: u32, data: &[u8]) -> Vec<u8> {
+    let mut f = vec![1, cmd];
+    f.extend((data.len() as u16).to_le_bytes());
+    f.extend(sid.to_le_bytes());
+    f.extend(data);
+    f
+}
+
+#[tokio::test]
+async fn mux_wire_format_matches_smux_v1() {
+    let (a, mut peer) = duplex(1 << 16);
+    let client = mux::Session::new(Box::new(a), true);
+    let mut s1 = client.open().await.unwrap();
+    let mut s3 = client.open().await.unwrap();
+    s1.write_all(b"one").await.unwrap();
+    s3.shutdown().await.unwrap();
+    let want = [smux(0, 1, b""), smux(0, 3, b""), smux(2, 1, b"one"), smux(1, 3, b"")].concat();
+    let mut got = vec![0u8; want.len()];
+    within(peer.read_exact(&mut got)).await.unwrap();
+    assert_eq!(got, want, "SYN with odd ids, PSH, FIN; little-endian length and id");
+    // data for stream 1, a NOP, data for an unknown stream, then FIN: s1 reads it and ends
+    peer.write_all(
+        &[
+            smux(2, 1, b"back"),
+            smux(3, 0, b""),
+            smux(2, 99, b"lost"),
+            smux(1, 1, b""),
+        ]
+        .concat(),
+    )
+    .await
+    .unwrap();
+    let mut back = Vec::new();
+    within(s1.read_to_end(&mut back)).await.unwrap();
+    assert_eq!(back, b"back");
+    // SYN from a server is ignored by a client (more than its accept queue holds), and an empty
+    // PSH is not the end of a stream
+    let mut s5 = client.open().await.unwrap();
+    let mut syn = [0u8; 8];
+    within(peer.read_exact(&mut syn)).await.unwrap();
+    assert_eq!(syn.to_vec(), smux(0, 5, b""));
+    let mut junk: Vec<u8> = (0..100).flat_map(|i| smux(0, 2 * i + 2, b"")).collect();
+    junk.extend(smux(2, 5, b""));
+    junk.extend(smux(2, 5, b"after"));
+    peer.write_all(&junk).await.unwrap();
+    let mut b5 = [0u8; 5];
+    within(s5.read_exact(&mut b5)).await.unwrap();
+    assert_eq!(&b5, b"after");
+    s5.shutdown().await.unwrap();
+    within(peer.read_exact(&mut syn)).await.unwrap();
+    assert_eq!(syn.to_vec(), smux(1, 5, b""));
+    // dropping a stream that was not shut down sends its FIN
+    drop(s1);
+    let mut fin = [0u8; 8];
+    within(peer.read_exact(&mut fin)).await.unwrap();
+    assert_eq!(fin.to_vec(), smux(1, 1, b""));
+    // a frame with another version ends the session: open streams see EOF
+    peer.write_all(&[2, 2, 0, 0, 3, 0, 0, 0]).await.unwrap();
+    let mut rest = Vec::new();
+    within(s3.read_to_end(&mut rest)).await.unwrap();
+    for _ in 0..100 {
+        if client.is_closed() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(client.is_closed());
+    assert!(client.open().await.is_err());
+}
+
+#[tokio::test]
+async fn mux_server_refuses_streams_beyond_the_limit_and_unknown_commands() {
+    let (b, mut peer) = duplex(1 << 20);
+    let server = mux::Session::new(Box::new(b), false);
+    let mut frames = Vec::new();
+    for sid in 0..=mux::MAX_STREAMS as u32 {
+        frames.extend(smux(0, 2 * sid + 1, b""));
+    }
+    peer.write_all(&frames).await.unwrap();
+    let mut held = Vec::new();
+    for _ in 0..mux::MAX_STREAMS {
+        held.push(within(server.accept()).await.unwrap());
+    }
+    let over = 2 * mux::MAX_STREAMS as u32 + 1;
+    let mut fin = [0u8; 8];
+    within(peer.read_exact(&mut fin)).await.unwrap();
+    assert_eq!(fin.to_vec(), smux(1, over, b""), "one stream too many is refused");
+    peer.write_all(&smux(7, 1, b"")).await.unwrap();
+    assert!(
+        within(server.accept()).await.is_none(),
+        "an unknown command ends the session"
+    );
+}
+
+#[tokio::test]
+async fn mux_keepalive_sends_nops_and_times_out_a_silent_peer() {
+    tokio::time::pause();
+    let (a, mut peer) = duplex(1 << 16);
+    let client = mux::Session::new(Box::new(a), true);
+    let mut nop = [0u8; 8];
+    for _ in 0..2 {
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        within(peer.read_exact(&mut nop)).await.unwrap();
+        assert_eq!(nop.to_vec(), smux(3, 0, b""), "a NOP every 10 s");
+    }
+    tokio::time::sleep(Duration::from_secs(11)).await;
+    assert!(client.is_closed(), "nothing heard for 30 s");
+}
+
+#[tokio::test]
+async fn mux_pool_shares_one_session_and_replaces_a_dead_one() {
+    let pool = mux::Pool::default();
+    let dials = Arc::new(AtomicU64::new(0));
+    let peers = Arc::new(Mutex::new(Vec::new()));
+    let dial = || {
+        let (dials, peers) = (dials.clone(), peers.clone());
+        async move {
+            dials.fetch_add(1, Relaxed);
+            let (a, b) = duplex(1 << 16);
+            lock(&peers).push(b);
+            Ok::<Stream, io::Error>(Box::new(a))
+        }
+    };
+    let _s1 = pool.stream(dial).await.unwrap();
+    let _s2 = pool.stream(dial).await.unwrap();
+    assert_eq!(dials.load(Relaxed), 1);
+    lock(&peers).clear(); // the connection dies
+    let mut ok = false;
+    for _ in 0..100 {
+        if pool.stream(dial).await.is_ok() && dials.load(Relaxed) == 2 {
+            ok = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(ok, "a new session after the old one closed");
+    let failing = || async { Err::<Stream, _>(err("refused")) };
+    let pool = mux::Pool::default();
+    assert!(pool.stream(failing).await.is_err());
+}
+
+#[test]
+fn parse_websocket_transports() {
+    for (url, scheme, t, tls, name) in [
+        ("ws://:1", "auto", Transport::Ws, false, "ws"),
+        ("wss://:1", "auto", Transport::Ws, true, "wss"),
+        ("mws://:1", "auto", Transport::Mws, false, "mws"),
+        ("mwss://:1", "auto", Transport::Mws, true, "mwss"),
+        ("socks5+ws://:1", "socks5", Transport::Ws, false, "socks5+ws"),
+        ("socks+mwss://:1", "socks5", Transport::Mws, true, "socks5+mwss"),
+        ("http+wss://:1", "http", Transport::Ws, true, "http+wss"),
+        ("https://:1", "http", Transport::Tcp, true, "https"),
+        ("http+tls://:1", "http", Transport::Tcp, true, "https"),
+        ("socks5+tls://:1", "socks5", Transport::Tcp, true, "socks5+tls"),
+        ("tcp://:1/h:1", "tcp", Transport::Tcp, false, "tcp"),
+    ] {
+        let n = node(url);
+        assert_eq!(
+            (n.scheme.as_str(), n.transport, n.tls, n.name().as_str()),
+            (scheme, t, tls, name),
+            "{url}"
+        );
+        assert_eq!(n.ws_path, "/ws");
+    }
+    let n = node("ws://h:1?path=/tunnel&host=cdn.example.com");
+    assert_eq!(
+        (n.ws_path.as_str(), n.ws_host.as_deref()),
+        ("/tunnel", Some("cdn.example.com"))
+    );
+    assert_eq!(node("ws://h:1?ws.path=/a&ws.host=b").ws_path, "/a");
+    for (bad, msg) in [
+        ("socks5+kcp://:1", "unknown transport \"kcp\""),
+        ("ws://:1?path=ws", "must start with /"),
+    ] {
+        let e = Node::parse(bad).unwrap_err();
+        assert!(e.contains(msg), "{bad}: {e}");
+    }
+    assert_eq!(node("auto+tls://:1").name(), "auto+tls");
+    let hop = Hop::new(node("socks5+mws://a:1,b:1"));
+    assert!(
+        !Arc::ptr_eq(&hop.nodes[0].mux, &hop.nodes[1].mux),
+        "each node has its own session"
+    );
+}
+
+#[tokio::test]
+async fn proxies_over_websocket_and_mux_transports() {
+    let _l = LOOPBACK.read().await;
+    let echo = echo_server().await;
+    for scheme in ["ws", "mws", "socks5+ws", "http+ws", "socks5+mws", "http+mws"] {
+        let server = spawn(&format!("{scheme}://u:password-123@:0?path=/t"), &[]).await;
+        let proto = if scheme.starts_with("socks5") { "socks5" } else { "http" };
+        let t = scheme.rsplit('+').next().unwrap();
+        let chain = [Hop::new(node(&format!(
+            "{proto}+{t}://u:password-123@{server}?path=/t"
+        )))];
+        for i in 0..3 {
+            let mut s = within(dial(&chain, &echo, &Policy::default())).await.unwrap();
+            echo_roundtrip(&mut s, format!("{scheme} {i}").as_bytes()).await;
+        }
+    }
+    // auto over WebSocket serves both protocols
+    let server = spawn("ws://u:password-123@:0", &[]).await;
+    for proto in ["http", "socks5"] {
+        let chain = [Hop::new(node(&format!("{proto}+ws://u:password-123@{server}")))];
+        let mut s = within(dial(&chain, &echo, &Policy::default())).await.unwrap();
+        echo_roundtrip(&mut s, proto.as_bytes()).await;
+    }
+    // the wrong path is refused by the server and blamed on the node
+    let chain = [Hop::new(node(&format!("ws://u:password-123@{server}?path=/nope")))];
+    let e = within(dial(&chain, &echo, &Policy::default())).await.err().unwrap();
+    assert!(e.to_string().contains("404"), "{e}");
+    assert!(!chain[0].available(0));
+}
+
+#[tokio::test]
+async fn mws_connections_share_one_tcp_connection() {
+    let _l = LOOPBACK.read().await;
+    let echo = echo_server().await;
+    let (server, sn, _) = spawn_full("socks5+mws://u:password-123@:0", &[]).await;
+    // count TCP connections with a tcp:// forward in front of the server
+    let (front, fwd, _) = spawn_full(&format!("tcp://:0/{server}"), &[]).await;
+    let chain = [Hop::new(node(&format!("socks5+mws://u:password-123@{front}")))];
+    let mut open = Vec::new();
+    for i in 0..5 {
+        let mut s = within(dial(&chain, &echo, &Policy::default())).await.unwrap();
+        echo_roundtrip(&mut s, format!("stream {i}").as_bytes()).await;
+        open.push(s);
+    }
+    assert_eq!(fwd.stats.conns.load(Relaxed), 1, "one TCP connection");
+    assert_eq!(sn.stats.conns.load(Relaxed), 5, "five tunnels");
+    drop(open);
+    let mut ok = false;
+    for _ in 0..100 {
+        ok = sn.stats.active.load(Relaxed) == 0;
+        if ok {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(ok, "closing the streams ends the tunnels, the session stays");
+    assert_eq!(fwd.stats.active.load(Relaxed), 1);
+    // a wrong password on one stream counts as a failed attempt but leaves the session up
+    let bad = [Hop::new(node(&format!("socks5+mws://u:wrong-password@{front}")))];
+    assert!(within(dial(&bad, &echo, &Policy::default())).await.is_err());
+    assert_eq!(sn.stats.auth_fails.load(Relaxed), 1);
+    lock(&FAILS).remove(&ban_key("127.0.0.1".parse().unwrap()));
+    let mut s = within(dial(&chain, &echo, &Policy::default())).await.unwrap();
+    echo_roundtrip(&mut s, b"still there").await;
+}
+
+#[tokio::test]
+async fn mws_through_an_earlier_hop_uses_its_own_session() {
+    let _l = LOOPBACK.read().await;
+    let echo = echo_server().await;
+    let first = spawn("http://u:password-123@:0", &[]).await;
+    let (second, sn, _) = spawn_full("socks5+mws://u:password-123@:0", &[]).await;
+    let chain = [
+        Hop::new(node(&format!("http://u:password-123@{first}"))),
+        Hop::new(node(&format!("socks5+mws://u:password-123@{second}"))),
+    ];
+    for i in 0..2 {
+        let mut s = within(dial(&chain, &echo, &Policy::default())).await.unwrap();
+        echo_roundtrip(&mut s, format!("two hops {i}").as_bytes()).await;
+    }
+    assert_eq!(sn.stats.conns.load(Relaxed), 2);
+}
+
 #[cfg(feature = "tls")]
 mod tls_tests {
     use super::*;
@@ -2574,6 +3194,35 @@ mod tls_tests {
 
     fn local(addr: &str) -> String {
         addr.replace("127.0.0.1", "localhost")
+    }
+
+    #[tokio::test]
+    async fn chain_through_wss_and_mwss_hops() {
+        let _l = LOOPBACK.read().await;
+        let c = TestCert::new(&["localhost"]);
+        let echo = echo_server().await;
+        for scheme in ["wss://u:p@", "socks5+wss://u:p@", "mwss://u:p@", "socks5+mwss://u:p@"] {
+            let server = spawn(&c.listener(scheme), &[]).await;
+            let proto = if scheme.starts_with("socks5") { "" } else { "http+" };
+            let tcp = spawn(
+                &format!("tcp://:0/{echo}"),
+                &[format!("{proto}{scheme}{}?caFile={}", local(&server), c.cert)],
+            )
+            .await;
+            for i in 0..2 {
+                let mut s = TcpStream::connect(&tcp).await.unwrap();
+                echo_roundtrip(&mut s, format!("{scheme} {i}").as_bytes()).await;
+            }
+        }
+        // without the CA the hop fails at TLS, before any WebSocket
+        let server = spawn(&c.listener("wss://u:p@"), &[]).await;
+        let mut n = node(&format!("http+wss://u:p@{}", local(&server)));
+        tls::setup_client(&mut n).unwrap();
+        let e = within(dial(&[Hop::new(n)], &echo, &Policy::default()))
+            .await
+            .err()
+            .unwrap();
+        assert!(e.to_string().contains("tls"), "{e}");
     }
 
     #[tokio::test]

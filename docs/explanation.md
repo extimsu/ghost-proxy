@@ -22,9 +22,9 @@ memory and no extra threads.
 
 A SOCKS5 client always sends the byte `0x05` first, the protocol version. An HTTP request
 starts with a method name such as `CONNECT` or `GET`, which is ASCII text and never `0x05`. An
-`auto` listener *peeks* at the first byte without consuming it and hands the connection to the
-SOCKS5 or HTTP handler. The handler then reads the stream from the start, as if it had a
-dedicated port.
+`auto` listener reads the first byte (after TLS and WebSocket, if any), puts it back in front of
+the stream, and hands the connection to the SOCKS5 or HTTP handler. The handler then reads the
+stream from the start, as if it had a dedicated port.
 
 ## How chaining works
 
@@ -121,11 +121,13 @@ scheme) so common gost commands work unchanged. It deliberately implements only 
 | Language / runtime | Go | Rust, Tokio |
 | Dependencies | many | four (`tokio`, `socket2`, and `tokio-rustls` + `webpki-roots` for the optional `tls` feature) |
 | Binary / image | tens of MB | about 2 MB, `scratch` image |
-| Protocols | dozens of proxies and transports | HTTP, SOCKS5 (with UDP and BIND), TCP/UDP and remote forwarding, TLS |
+| Protocols | dozens of proxies and transports | HTTP, SOCKS5 (with UDP and BIND), TCP/UDP and remote forwarding |
+| Transports | TLS, WebSocket, HTTP/2, gRPC, QUIC, KCP, … | TLS, WebSocket (`ws`, `wss`) and multiplexed WebSocket (`mws`, `mwss`, smux v1) |
 | Configuration | CLI, YAML/JSON, web API | CLI only |
 | Chaining | yes, chain groups, load balancing, bypass rules | one chain; failover, load balancing and bypass rules per hop |
 | UDP over a chain | yes (UDP-over-TCP) | no: UDP is relayed directly |
 
 Being smaller makes Ghost-Proxy easier to audit and gives it a smaller attack surface. If you need
-other transports or UDP through a chain, use go-gost for now, or request those features. The
+transports beyond TLS and WebSocket, or UDP through a chain, use go-gost for now, or request
+those features. The
 [reference](reference.md#unsupported-gost-features) lists exactly what is missing.

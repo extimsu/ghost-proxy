@@ -8,6 +8,7 @@ Without Docker, pass the same flags to the binary: `ghost-proxy -L … -F …`.
 - [Encrypt the proxy with TLS](#encrypt-the-proxy-with-tls)
 - [Link two proxies over an encrypted hop](#link-two-proxies-over-an-encrypted-hop)
 - [Run HTTP and SOCKS5 on a single port](#run-http-and-socks5-on-a-single-port)
+- [Disguise the proxy as a website (WebSocket)](#disguise-the-proxy-as-a-website-websocket)
 - [Chain through upstream proxies](#chain-through-upstream-proxies)
 - [Forward a TCP port](#forward-a-tcp-port)
 - [Forward a range of ports or a UDP port](#forward-a-range-of-ports-or-a-udp-port)
@@ -97,6 +98,42 @@ request are encrypted, so this is the listener to publish on the internet.
 Chrome and Edge use an HTTPS proxy through a PAC file (`return "HTTPS proxy.example.com:8443";`).
 `socks5+tls://` works the same way, but few clients speak SOCKS5 over TLS; use it between two
 Ghost-Proxies (next section).
+
+## Disguise the proxy as a website (WebSocket)
+
+Networks that allow only web traffic, and CDNs, pass WebSocket. Run the server on 443 with
+`mwss` (WebSocket over TLS, multiplexed):
+
+```sh
+# on the server
+GHOST_AUTH=alice:... ghost-proxy -L 'mwss://:443?certFile=cert.pem&keyFile=key.pem&path=/api/stream'
+# on your machine: local HTTP+SOCKS5 proxy on 8080, everything through the server
+ghost-proxy -L 127.0.0.1:8080 -F 'socks5+mwss://alice:...@proxy.example.com:443?path=/api/stream'
+```
+
+Any other path gets `404 Not Found`, and the server talks only TLS on 443. With `mwss`, all your
+connections share one TCP connection and one TLS handshake, so new tunnels open without a round
+trip to set up TLS.
+
+Behind nginx, terminate TLS in nginx and run a plain `ws://` listener on localhost:
+
+```nginx
+location /api/stream {
+    proxy_pass http://127.0.0.1:8081;
+    proxy_http_version 1.1;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection "upgrade";
+    proxy_read_timeout 1h;
+}
+```
+
+```sh
+ghost-proxy -L 'ws://127.0.0.1:8081?path=/api/stream'
+```
+
+The client then uses `socks5+wss://…@proxy.example.com:443?path=/api/stream`. This works with
+gost on either side too: `gost -L socks5+mwss://…` and `ghost-proxy -F socks5+mwss://…` talk to
+each other, and the other way round.
 
 ## Link two proxies over an encrypted hop
 

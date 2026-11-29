@@ -53,85 +53,132 @@ pub async fn serve(listener: TcpListener, node: Arc<Node>, chain: Arc<Vec<Hop>>)
         tokio::spawn(async move {
             let _permits = (permit, listener_permit);
             tune(&client);
-            let res = timeout(HANDSHAKE_TIMEOUT, handshake(client, &node, &chain)).await;
+            let Ok(link) = client.local_addr().and_then(|l| Ok((l.ip(), client.peer_addr()?.ip()))) else {
+                return;
+            };
+            let deadline = tokio::time::Instant::now() + HANDSHAKE_TIMEOUT;
+            let conn = match tokio::time::timeout_at(deadline, transport_accept(client, &node)).await {
+                Ok(Ok(c)) => c,
+                Ok(Err(e)) => return failed(&node, peer, e),
+                Err(_) => return failed(&node, peer, err("handshake timed out")),
+            };
+            if node.transport != Transport::Mws {
+                return session(conn, peer, link, &node, &chain, slot, deadline).await;
+            }
+            // mws: every stream is a proxy connection of its own
             drop(slot);
-            match res {
-                Ok(Ok(s)) => {
-                    let user = s.user.as_deref().map(|u| format!(" {u}")).unwrap_or_default();
-                    eprintln!("{peer}{user} -> {}://{} -> {}", node.name(), node.addr, s.target);
-                    let mut client = s.client;
-                    let upstream: Stream = match s.upstream {
-                        Upstream::Tcp(u) => u,
-                        Upstream::Udp(r) => {
-                            Stats::add(&node.stats.conns, 1);
-                            let _active = Active::new(&node.stats);
-                            return udp_relay(client, r, &node).await;
-                        }
-                        Upstream::Bind(w) => match w.wait(&mut client).await {
-                            Ok((u, from)) => {
-                                eprintln!("{from} -> {} -> {peer}{user}", s.target);
-                                Box::new(u)
-                            }
-                            Err(e) => return eprintln!("{peer}: bind {}: {e}", s.target),
-                        },
-                    };
-                    Stats::add(&node.stats.conns, 1);
-                    let _active = Active::new(&node.stats);
-                    let client = Box::new(Counted {
-                        inner: client,
-                        stats: node.stats.clone(),
-                    });
-                    let _ = relay(client, upstream, &node.limits).await;
-                }
-                Ok(Err(e)) => {
-                    Stats::add(&node.stats.errors, 1);
-                    if e.kind() == io::ErrorKind::PermissionDenied {
-                        Stats::add(&node.stats.auth_fails, 1);
-                        record_fail(peer.ip());
-                    }
-                    if is_denied(&e) {
-                        Stats::add(&node.stats.denied, 1);
-                    }
-                    eprintln!("{peer}: {e}")
-                }
-                Err(_) => {
-                    Stats::add(&node.stats.errors, 1);
-                    eprintln!("{peer}: handshake timed out")
-                }
+            let mux = crate::mux::Session::new(conn, false);
+            while let Some(stream) = mux.accept().await {
+                let (Ok(permit), Some(slot)) = (CONNS.try_acquire(), HandshakeSlot::take(peer.ip())) else {
+                    Stats::add(&node.stats.dropped, 1);
+                    continue; // dropping the stream closes it
+                };
+                let (node, chain) = (node.clone(), chain.clone());
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    let deadline = tokio::time::Instant::now() + HANDSHAKE_TIMEOUT;
+                    session(Box::new(stream), peer, link, &node, &chain, slot, deadline).await
+                });
             }
         });
     }
 }
 
-pub async fn handshake(c: TcpStream, node: &Node, chain: &[Hop]) -> io::Result<Session> {
-    let link = (c.local_addr()?.ip(), c.peer_addr()?.ip());
-    if let Some(cfg) = &node.server_tls {
-        let c = tls::accept(cfg, c).await?;
-        return match node.scheme.as_str() {
-            "http" => http_serve(c, node, chain).await,
-            _ => socks5_serve(c, node, chain, link).await,
-        };
-    }
-    let scheme = match node.scheme.as_str() {
-        "auto" => {
-            let mut b = [0u8];
-            c.peek(&mut b).await?;
-            if b[0] == 5 { "socks5" } else { "http" }
-        }
-        s => s,
+/// TLS and WebSocket, as the listener's scheme says.
+async fn transport_accept(c: TcpStream, node: &Node) -> io::Result<Stream> {
+    let s: Stream = match &node.server_tls {
+        Some(cfg) => tls::accept(cfg, c).await?,
+        None => Box::new(c),
     };
-    match scheme {
+    match node.transport {
+        Transport::Tcp => Ok(s),
+        _ => ws::accept(s, &node.ws_path).await,
+    }
+}
+
+fn failed(node: &Node, peer: SocketAddr, e: io::Error) {
+    Stats::add(&node.stats.errors, 1);
+    if e.kind() == io::ErrorKind::PermissionDenied {
+        Stats::add(&node.stats.auth_fails, 1);
+        record_fail(peer.ip());
+    }
+    if is_denied(&e) {
+        Stats::add(&node.stats.denied, 1);
+    }
+    eprintln!("{peer}: {e}")
+}
+
+/// One proxy connection: the protocol handshake, then the relay.
+async fn session(
+    c: Stream,
+    peer: SocketAddr,
+    link: (IpAddr, IpAddr),
+    node: &Arc<Node>,
+    chain: &[Hop],
+    slot: HandshakeSlot,
+    deadline: tokio::time::Instant,
+) {
+    let res = tokio::time::timeout_at(deadline, handshake(c, node, chain, link)).await;
+    drop(slot);
+    let s = match res {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => return failed(node, peer, e),
+        Err(_) => return failed(node, peer, err("handshake timed out")),
+    };
+    let user = s.user.as_deref().map(|u| format!(" {u}")).unwrap_or_default();
+    eprintln!("{peer}{user} -> {}://{} -> {}", node.name(), node.addr, s.target);
+    let mut client = s.client;
+    let upstream: Stream = match s.upstream {
+        Upstream::Tcp(u) => u,
+        Upstream::Udp(r) => {
+            Stats::add(&node.stats.conns, 1);
+            let _active = Active::new(&node.stats);
+            return udp_relay(client, r, node).await;
+        }
+        Upstream::Bind(w) => match w.wait(&mut client).await {
+            Ok((u, from)) => {
+                eprintln!("{from} -> {} -> {peer}{user}", s.target);
+                Box::new(u)
+            }
+            Err(e) => return eprintln!("{peer}: {}: {e}", s.target),
+        },
+    };
+    Stats::add(&node.stats.conns, 1);
+    let _active = Active::new(&node.stats);
+    let client = Box::new(Counted {
+        inner: client,
+        stats: node.stats.clone(),
+    });
+    let _ = relay(client, upstream, &node.limits).await;
+}
+
+/// The proxy protocol on an accepted connection (after TLS / WebSocket).
+pub async fn handshake(c: Stream, node: &Node, chain: &[Hop], link: (IpAddr, IpAddr)) -> io::Result<Session> {
+    match node.scheme.as_str() {
         "tcp" => {
             let (upstream, target) = dial_target(node, chain).await?;
             Ok(Session {
-                client: Box::new(c),
+                client: c,
                 upstream: Upstream::Tcp(upstream),
                 target,
                 user: None,
             })
         }
-        "http" => http_serve(Box::new(c), node, chain).await,
-        _ => socks5_serve(Box::new(c), node, chain, link).await,
+        "http" => http_serve(c, node, chain).await,
+        "socks5" => socks5_serve(c, node, chain, link).await,
+        _ => {
+            // auto: SOCKS5 starts with its version byte, anything else is HTTP
+            let mut c = c;
+            let first = c.read_u8().await?;
+            let c: Stream = Box::new(Prefixed {
+                first: Some(first),
+                inner: c,
+            });
+            match first {
+                5 => socks5_serve(c, node, chain, link).await,
+                _ => http_serve(c, node, chain).await,
+            }
+        }
     }
 }
 
@@ -156,6 +203,48 @@ async fn dial_target(node: &Node, chain: &[Hop]) -> io::Result<(Stream, String)>
         }
     }
     Err(last.unwrap_or_else(|| err("tcp: no target")))
+}
+
+/// A stream with one byte already read from it put back in front.
+struct Prefixed {
+    first: Option<u8>,
+    inner: Stream,
+}
+
+impl AsyncRead for Prefixed {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        if let Some(b) = self.first.take() {
+            buf.put_slice(&[b]);
+            return std::task::Poll::Ready(Ok(()));
+        }
+        std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for Prefixed {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        b: &[u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        std::pin::Pin::new(&mut self.inner).poll_write(cx, b)
+    }
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
 }
 
 pub async fn http_serve(c: Stream, node: &Node, chain: &[Hop]) -> io::Result<Session> {

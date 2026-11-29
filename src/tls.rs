@@ -66,7 +66,7 @@ mod imp {
         let mut cfg = builder
             .with_single_cert(load_certs(cert)?, load_key(key)?)
             .map_err(|e| format!("{cert}: {e}"))?;
-        if n.scheme == "http" {
+        if n.scheme == "http" || n.transport != crate::Transport::Tcp {
             cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
         }
         Ok(Arc::new(cfg))
@@ -86,7 +86,7 @@ mod imp {
             (None, None) => builder.with_no_client_auth(),
             _ => return Err(format!("chain node {}: certFile= and keyFile= go together", n.addr)),
         };
-        if n.scheme == "http" {
+        if n.scheme == "http" || n.transport != crate::Transport::Tcp {
             cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
         }
         Ok(Arc::new(cfg))

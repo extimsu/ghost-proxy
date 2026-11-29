@@ -2,10 +2,23 @@
 
 use crate::*;
 
+/// What carries the proxy protocol: plain TCP, WebSocket, or multiplexed WebSocket (smux).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub enum Transport {
+    #[default]
+    Tcp,
+    Ws,
+    Mws,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Node {
-    pub scheme: String, // base protocol: auto | http | socks5 | tcp
+    pub scheme: String, // base protocol: auto | http | socks5 | tcp | udp | rtcp
     pub tls: bool,
+    pub transport: Transport,
+    pub ws_path: String,                // ws: the HTTP path of the WebSocket endpoint
+    pub ws_host: Option<String>,        // ws chain node: Host header (default: the node's address)
+    pub mux: Arc<crate::mux::Pool>,     // mws chain node: its shared session
     pub auth: Option<(String, String)>, // from the URL; what a chain hop sends
     pub users: Vec<(String, String)>,   // who a listener lets in
     pub tokens: Vec<String>,            // base64(user:pass) per user, for HTTP Basic
@@ -36,9 +49,24 @@ impl Node {
     pub fn parse(s: &str) -> Result<Node, String> {
         let (scheme, rest) = s.split_once("://").unwrap_or(("auto", s));
         let scheme = scheme.to_ascii_lowercase();
-        let (scheme, tls) = match scheme.as_str() {
-            "https" => ("http", true),
-            s => s.strip_suffix("+tls").map_or((s, false), |b| (b, true)),
+        // base+transport, as gost: http+tls, socks5+wss; a bare ws:// is auto (listener) / http (-F)
+        let (base, transport) = match scheme.as_str() {
+            "https" => ("http", "tls"),
+            t @ ("ws" | "wss" | "mws" | "mwss") => ("auto", t),
+            s => s.split_once('+').unwrap_or((s, "")),
+        };
+        let (scheme, transport, tls) = match transport {
+            "" => (base, Transport::Tcp, false),
+            "tls" => (base, Transport::Tcp, true),
+            "ws" => (base, Transport::Ws, false),
+            "wss" => (base, Transport::Ws, true),
+            "mws" => (base, Transport::Mws, false),
+            "mwss" => (base, Transport::Mws, true),
+            t => {
+                return Err(format!(
+                    "unknown transport {t:?} in {s:?} (use tls, ws, wss, mws or mwss)"
+                ));
+            }
         };
         let scheme = if scheme == "socks" { "socks5" } else { scheme }.to_string();
         let (auth, hostpart) = match rest.rsplit_once('@') {
@@ -55,6 +83,8 @@ impl Node {
         let mut n = Node {
             scheme,
             tls,
+            transport,
+            ws_path: "/ws".into(),
             users: auth.iter().cloned().collect(),
             auth,
             max_fails: 1,
@@ -87,6 +117,8 @@ impl Node {
                 "udp" => "udp",
                 "bind" => "bind",
                 "ttl" => "ttl",
+                "path" | "ws.path" => "path",
+                "host" | "ws.host" => "host",
                 _ => return Err(format!("unknown parameter {k:?} in {s:?}")),
             };
             if n.keys.contains(&key) {
@@ -110,6 +142,9 @@ impl Node {
                 "failTimeout" => n.fail_timeout = parse_duration(v).map_err(bad)?,
                 "udp" => n.udp = parse_bool(v).map_err(bad)?,
                 "bind" => n.bind = parse_bool(v).map_err(bad)?,
+                "path" if !v.starts_with('/') => return Err(format!("{k}: must start with /")),
+                "path" => n.ws_path = v.to_string(),
+                "host" => n.ws_host = Some(v.to_string()),
                 _ => n.ttl = parse_duration(v).map_err(bad)?,
             }
         }
@@ -202,10 +237,19 @@ impl Node {
     }
 
     pub fn name(&self) -> String {
-        match (self.scheme.as_str(), self.tls) {
-            ("http", true) => "https".into(),
-            (s, true) => format!("{s}+tls"),
-            (s, false) => s.into(),
+        let t = match (self.transport, self.tls) {
+            (Transport::Tcp, false) => "",
+            (Transport::Tcp, true) => "tls",
+            (Transport::Ws, false) => "ws",
+            (Transport::Ws, true) => "wss",
+            (Transport::Mws, false) => "mws",
+            (Transport::Mws, true) => "mwss",
+        };
+        match (self.scheme.as_str(), t) {
+            (s, "") => s.into(),
+            ("http", "tls") => "https".into(),
+            ("auto", t) if t != "tls" => t.into(),
+            (s, t) => format!("{s}+{t}"),
         }
     }
 
