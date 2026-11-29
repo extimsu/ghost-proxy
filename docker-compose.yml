@@ -1,10 +1,15 @@
 services:
   ghost-proxy:
-    build: .
+    build:
+      context: .
+      # Uncomment to build without TLS (https:// and socks5+tls:// then refuse to start):
+      # args: { CARGO_FLAGS: "--no-default-features" }
     image: ghost-proxy:latest
     restart: unless-stopped
-    # Same flags as upstream go-gost. Add user:pass@ before exposing beyond localhost,
-    # e.g. "http://${GHOST_USER}:${GHOST_PASS}@:8080".
+    # Credentials are mandatory. Put GHOST_AUTH=user:password (password 12+ chars) in .env;
+    # generate one with: echo "GHOST_AUTH=me:$(openssl rand -hex 16)" > .env
+    environment:
+      GHOST_AUTH: ${GHOST_AUTH:?set GHOST_AUTH=user:password in .env}
     command: ["-L", "http://:8080", "-L", "socks5://:1080"]
     ports:
       - "127.0.0.1:8080:8080"

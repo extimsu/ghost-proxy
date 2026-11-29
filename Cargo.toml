@@ -4,9 +4,20 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-tokio = { version = "1.54.1", features = ["rt-multi-thread", "net", "io-util", "macros", "time", "signal"] }
+socket2 = { version = "0.6", features = ["all"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "net", "io-util", "macros", "time", "signal", "sync"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"], optional = true }
+webpki-roots = { version = "1.0.12", optional = true }
+
+[features]
+default = ["tls"]
+# https:// and socks5+tls:// listeners and chain hops. Build with --no-default-features to drop it.
+tls = ["dep:tokio-rustls", "dep:webpki-roots"]
 
 [profile.release]
 lto = true
 codegen-units = 1
 strip = true
+
+[dev-dependencies]
+rcgen = { version = "0.14.10", default-features = false, features = ["ring", "pem"] }

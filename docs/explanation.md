@@ -67,11 +67,19 @@ traffic is HTTPS.
 
 **What it protects against:**
 
-- **Unauthorised use:** set `user:pass@` and only clients with the credentials can use the
-  proxy. Credentials are compared in constant time, so response timing does not reveal how much
-  of a guess was correct.
-- **Resource exhaustion from slow clients:** the 30-second handshake timeout and the 16 KiB
-  request-head limit.
+- **Unauthorised use:** every proxy listener requires a username and a password of at least 12
+  characters. The proxy does not start without them. Credentials are compared in constant time,
+  so response timing reveals neither how much of a guess was correct nor the password length.
+- **Online password guessing:** 5 wrong attempts from one IP (or IPv6 /64) lock it out for 60
+  seconds after its last attempt.
+- **Request smuggling:** plain-HTTP request heads with bare CR, NUL or folded lines are rejected
+  before anything is forwarded.
+- **Eavesdropping and man-in-the-middle:** TLS 1.3 listeners and TLS chain hops. Chain hops always
+  verify the certificate against `caFile` or the public CAs and never send the password to an
+  unverified server.
+- **Resource exhaustion:** at most 4096 concurrent connections, at most 128 unfinished handshakes
+  per client IP, a 30-second handshake timeout and a 16 KiB request-head limit. TCP keepalive
+  frees the slots of clients that disappeared without closing their connection.
 - **Container breakout impact:** the container runs as `nobody`, with a read-only filesystem, no
   Linux capabilities and `no-new-privileges`, on an image with no shell or tools. A bug in the
   proxy gives an attacker very little to work with.
@@ -79,17 +87,20 @@ traffic is HTTPS.
 
 **What it does not protect against:**
 
-- **Eavesdropping.** HTTP Basic and SOCKS5 username/password authentication send credentials
-  essentially in clear text, and plain-HTTP traffic is unencrypted. Anyone on the network path
-  between client and proxy can read them. Ghost-Proxy has no TLS transport yet, so on untrusted
-  networks reach it through an SSH tunnel, WireGuard or another VPN.
-- **Credential visibility on the host.** The password is part of the command line, so anyone who
-  can run `docker inspect` or `ps` on the host can read it.
-- **Abuse by authorised users.** There are no destination allow-lists, rate limits or connection
-  caps. A client with valid credentials can reach anything the proxy can, including services on
+- **Eavesdropping on non-TLS listeners and hops.** On `http://` and `socks5://`, credentials
+  travel essentially in clear text. Use `https://` / `socks5+tls://` (TLS 1.3, certificate always
+  verified on chain hops) for anything that crosses an untrusted network.
+- **Credential visibility on the host.** With `GHOST_AUTH` the password stays out of `ps`, but root
+  and anyone who can run `docker inspect` can still read it. Inline `user:pass@` credentials are
+  visible to every local user.
+- **Distributed guessing.** The lockout is per IP. An attacker with many addresses gets 5 guesses
+  per minute from each one. A random password (`openssl rand -hex 16`) makes this pointless.
+- **Slow clients filling the connection cap from many addresses.** One IP can hold at most 128
+  unfinished handshakes, but 32 or more attacking addresses together can still fill the 4096
+  slots for up to 30 seconds at a time.
+- **`tcp://` forwards.** These have no authentication at all.
+- **Abuse by authorised users.** There are no destination allow-lists or rate limits. A client with valid credentials can reach anything the proxy can, including services on
   the proxy host's internal network.
-- **Open-proxy misuse.** Without credentials and with public ports, the proxy *is* an open
-  proxy and will be found and abused.
 
 ## Differences from go-gost
 
@@ -99,12 +110,12 @@ scheme) so common gost commands work unchanged. It deliberately implements only 
 | | go-gost | Ghost-Proxy |
 |---|---|---|
 | Language / runtime | Go | Rust, Tokio |
-| Dependencies | many | one (`tokio`) |
-| Binary / image | tens of MB | under 1 MB, `scratch` image |
-| Protocols | dozens of proxies and transports | HTTP, SOCKS5, TCP forwarding |
+| Dependencies | many | four (`tokio`, `socket2`, and `tokio-rustls` + `webpki-roots` for the optional `tls` feature) |
+| Binary / image | tens of MB | about 2 MB, `scratch` image |
+| Protocols | dozens of proxies and transports | HTTP, SOCKS5, TCP forwarding, all over TLS |
 | Configuration | CLI, YAML/JSON, web API | CLI only |
 | Chaining | yes, with load balancing and bypass rules | yes, single fixed chain |
 
 Being smaller makes Ghost-Proxy easier to audit and gives it a smaller attack surface. If you need
-encrypted transports, UDP or reverse tunnels, use go-gost for now, or request those features. The
+other transports, UDP or reverse tunnels, use go-gost for now, or request those features. The
 [reference](reference.md#unsupported-gost-features) lists exactly what is missing.

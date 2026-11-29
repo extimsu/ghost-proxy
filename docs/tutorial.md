@@ -1,12 +1,24 @@
 # Tutorial: your first proxy
 
-In this tutorial you will start Ghost-Proxy in Docker, send traffic through it over HTTP and SOCKS5,
-protect it with a password, and shut it down. It takes about ten minutes.
+In this tutorial you will set a password, start Ghost-Proxy in Docker, send traffic through it
+over HTTP and SOCKS5, and shut it down. It takes about ten minutes.
 
 **You need:** Docker with Compose v2 (`docker compose version` works), `curl`, and a terminal
 open in the project folder.
 
-## 1. Start the proxy
+## 1. Set a password
+
+Ghost-Proxy refuses to start a proxy without credentials. Compose reads them from a `.env` file
+next to `docker-compose.yml` (it is in `.gitignore`):
+
+```sh
+echo "GHOST_AUTH=alice:$(openssl rand -hex 16)" > .env
+. ./.env     # load GHOST_AUTH into this shell for the curl commands below
+```
+
+The format is `user:password`. The password must be at least 12 characters.
+
+## 2. Start the proxy
 
 ```sh
 docker compose up -d --build
@@ -20,7 +32,7 @@ The first build compiles the Rust code and takes a minute or two. When it finish
 
 The container name starts with your folder name, so yours may differ.
 
-## 2. Check that it is listening
+## 3. Check that it is listening
 
 ```sh
 docker compose logs
@@ -35,10 +47,10 @@ The proxy runs two listeners: an HTTP proxy on port 8080 and a SOCKS5 proxy on p
 `0.0.0.0` is the address inside the container. On your machine, `docker-compose.yml` publishes
 both ports on `127.0.0.1` only.
 
-## 3. Send a request through the HTTP proxy
+## 4. Send a request through the HTTP proxy
 
 ```sh
-curl -sI -x http://127.0.0.1:8080 https://example.com
+curl -sI -x "http://$GHOST_AUTH@127.0.0.1:8080" https://example.com
 ```
 
 ```
@@ -63,10 +75,10 @@ ghost-proxy-1  | 192.168.117.1:52090 -> http://0.0.0.0:8080 -> example.com:443
 
 Each connection is logged as *client → listener → destination*.
 
-## 4. Send a request through the SOCKS5 proxy
+## 5. Send a request through the SOCKS5 proxy
 
 ```sh
-curl -s -o /dev/null -w '%{http_code}\n' -x socks5h://127.0.0.1:1080 https://example.com
+curl -s -o /dev/null -w '%{http_code}\n' -x "socks5h://$GHOST_AUTH@127.0.0.1:1080" https://example.com
 ```
 
 ```
@@ -76,20 +88,7 @@ curl -s -o /dev/null -w '%{http_code}\n' -x socks5h://127.0.0.1:1080 https://exa
 The `h` in `socks5h` tells curl to let the proxy look up the hostname instead of doing the DNS
 lookup itself.
 
-## 5. Add a password
-
-Right now anyone who can reach the ports can use the proxy. Open `docker-compose.yml` and change
-the `command` line to:
-
-```yaml
-    command: ["-L", "http://alice:s3cret@:8080", "-L", "socks5://alice:s3cret@:1080"]
-```
-
-Apply the change:
-
-```sh
-docker compose up -d
-```
+## 6. Check that the password is enforced
 
 Try without the password:
 
@@ -101,19 +100,11 @@ curl -s -o /dev/null -w '%{http_code}\n' -x http://127.0.0.1:8080 http://example
 407
 ```
 
-`407 Proxy Authentication Required` means the proxy refused the request. Now try with the password:
+`407 Proxy Authentication Required` means the proxy refused the request. After five wrong
+passwords within a minute, the proxy drops every connection from that client IP until it has
+stayed quiet for 60 seconds.
 
-```sh
-curl -s -o /dev/null -w '%{http_code}\n' -x http://alice:s3cret@127.0.0.1:8080 http://example.com
-curl -s -o /dev/null -w '%{http_code}\n' -x socks5h://alice:s3cret@127.0.0.1:1080 https://example.com
-```
-
-```
-200
-200
-```
-
-## 6. Stop the proxy
+## 7. Stop the proxy
 
 ```sh
 docker compose down
@@ -122,7 +113,8 @@ docker compose down
 ## What you have learned
 
 - Ghost-Proxy is configured entirely by its command line, which you set in `docker-compose.yml`.
-- Each `-L` flag adds a listener, and `user:pass@` in front of the address turns on authentication.
+- Each `-L` flag adds a listener. Every proxy listener needs credentials, from `GHOST_AUTH` or
+  `user:pass@` in front of the address.
 - The logs show every connection and where it went.
 
 Next, try the [how-to guides](how-to.md) to chain proxies or forward a port, or open the
