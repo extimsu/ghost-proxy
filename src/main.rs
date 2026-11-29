@@ -225,7 +225,19 @@ mod tls {
         Ok(certs)
     }
 
-    pub fn server(n: &Node) -> Result<Server, String> {
+    /// Load the listener's certificate and store the TLS config on the node.
+    pub fn setup_server(n: &mut Node) -> Result<(), String> {
+        n.server_tls = Some(server(n)?);
+        Ok(())
+    }
+
+    /// Build the chain hop's trust store and store the TLS config on the node.
+    pub fn setup_client(n: &mut Node) -> Result<(), String> {
+        n.client_tls = Some(client(n)?);
+        Ok(())
+    }
+
+    fn server(n: &Node) -> Result<Server, String> {
         let (Some(cert), Some(key), None) = (n.param("cert"), n.param("key"), n.param("ca")) else {
             return Err(format!(
                 "{}://{} needs certFile= and keyFile= (and no caFile=)",
@@ -245,7 +257,7 @@ mod tls {
         Ok(Arc::new(cfg))
     }
 
-    pub fn client(n: &Node) -> Result<Client, String> {
+    fn client(n: &Node) -> Result<Client, String> {
         if n.param("cert").is_some() || n.param("key").is_some() {
             return Err(format!("chain node {}: only caFile= is allowed", n.addr));
         }
@@ -300,10 +312,10 @@ mod tls {
     pub type Client = Infallible;
     const OFF: &str = "this binary was built without TLS support (cargo feature \"tls\")";
 
-    pub fn server(_: &Node) -> Result<Server, String> {
+    pub fn setup_server(_: &mut Node) -> Result<(), String> {
         Err(OFF.into())
     }
-    pub fn client(_: &Node) -> Result<Client, String> {
+    pub fn setup_client(_: &mut Node) -> Result<(), String> {
         Err(OFF.into())
     }
     pub async fn accept(cfg: &Server, _: TcpStream) -> io::Result<Stream> {
@@ -763,8 +775,6 @@ fn die(msg: &str) -> ! {
     std::process::exit(2)
 }
 
-// Without the tls feature the TLS config types are uninhabited, so TLS setup below is dead code.
-#[cfg_attr(not(feature = "tls"), allow(unreachable_code))]
 #[tokio::main]
 async fn main() {
     let (mut listen, mut chain) = (Vec::new(), Vec::new());
@@ -812,7 +822,7 @@ async fn main() {
             _ => die(&format!("unsupported listener scheme {}", n.name())),
         }
         if n.tls {
-            n.server_tls = Some(tls::server(n).unwrap_or_else(|e| die(&e)));
+            tls::setup_server(n).unwrap_or_else(|e| die(&e));
         } else if !n.params.is_empty() {
             die(&format!(
                 "certFile/keyFile need a TLS scheme (https:// or socks5+tls://), not {}://",
@@ -825,7 +835,7 @@ async fn main() {
             die(&format!("unsupported chain scheme {}", n.name()));
         }
         if n.tls {
-            n.client_tls = Some(tls::client(n).unwrap_or_else(|e| die(&e)));
+            tls::setup_client(n).unwrap_or_else(|e| die(&e));
         } else if !n.params.is_empty() {
             die(&format!(
                 "caFile needs a TLS scheme (https:// or socks5+tls://), not {}://",
@@ -858,17 +868,16 @@ mod tests {
     async fn spawn(node: &str, chain: &[String]) -> String {
         let mut n = Node::parse(node).unwrap();
         if n.tls {
-            n.server_tls = Some(tls::server(&n).unwrap());
+            tls::setup_server(&mut n).unwrap();
         }
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
         n.addr = l.local_addr().unwrap().to_string();
         let chain = chain
             .iter()
             .map(|c| {
-                #[cfg_attr(not(feature = "tls"), allow(unused_mut))]
                 let mut c = Node::parse(c).unwrap();
                 if c.tls {
-                    c.client_tls = Some(tls::client(&c).unwrap());
+                    tls::setup_client(&mut c).unwrap();
                 }
                 c
             })
