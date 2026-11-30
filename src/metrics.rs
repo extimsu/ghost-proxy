@@ -75,7 +75,15 @@ impl AsyncWrite for Counted {
 /// Chains by name: the -F chain is unnamed, a config file names them.
 pub type Chains = Arc<Vec<(String, Arc<Vec<Hop>>)>>;
 
+/// When the process started (read when the metrics server starts, at startup).
+static START: LazyLock<f64> = LazyLock::new(|| {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0.0, |d| d.as_secs_f64())
+});
+
 pub async fn serve_metrics(l: TcpListener, listeners: Arc<Vec<Arc<Node>>>, chains: Chains) {
+    LazyLock::force(&START);
     loop {
         let Ok((mut c, _)) = l.accept().await else {
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -102,6 +110,90 @@ pub async fn serve_metrics(l: TcpListener, listeners: Arc<Vec<Arc<Node>>>, chain
     }
 }
 
+/// The standard process_* metrics. CPU, memory and file descriptors come from /proc, so only
+/// Linux has them; elsewhere there is just the start time.
+fn process() -> String {
+    let mut out = String::new();
+    let mut put = |name: &str, kind: &str, help: &str, v: f64| {
+        out += &format!("# HELP {name} {help}\n# TYPE {name} {kind}\n{name} {v}\n");
+    };
+    put(
+        "process_start_time_seconds",
+        "gauge",
+        "Start time of the process since unix epoch in seconds.",
+        (*START * 1000.0).round() / 1000.0,
+    );
+    let read = |p: &str| std::fs::read_to_string(p).unwrap_or_default();
+    // fields after the ")" that ends the command name start at field 3 (state); utime and stime,
+    // fields 14 and 15, are in clock ticks of 1/100 s on every Linux architecture
+    let stat = read("/proc/self/stat");
+    let f: Vec<&str> = stat
+        .rsplit_once(')')
+        .map_or(vec![], |(_, r)| r.split_whitespace().collect());
+    if let (Some(u), Some(s)) = (f.get(11), f.get(12))
+        && let (Ok(u), Ok(s)) = (u.parse::<f64>(), s.parse::<f64>())
+    {
+        put(
+            "process_cpu_seconds_total",
+            "counter",
+            "Total user and system CPU time spent in seconds.",
+            (u + s) / 100.0,
+        );
+    }
+    let kb = |text: &str, key: &str| {
+        text.lines().find_map(|l| {
+            l.strip_prefix(key)?
+                .trim()
+                .strip_suffix("kB")?
+                .trim()
+                .parse::<f64>()
+                .ok()
+        })
+    };
+    let status = read("/proc/self/status");
+    if let Some(v) = kb(&status, "VmRSS:") {
+        put(
+            "process_resident_memory_bytes",
+            "gauge",
+            "Resident memory size in bytes.",
+            v * 1024.0,
+        );
+    }
+    if let Some(v) = kb(&status, "VmSize:") {
+        put(
+            "process_virtual_memory_bytes",
+            "gauge",
+            "Virtual memory size in bytes.",
+            v * 1024.0,
+        );
+    }
+    if let Ok(d) = std::fs::read_dir("/proc/self/fd") {
+        put(
+            "process_open_fds",
+            "gauge",
+            "Number of open file descriptors.",
+            d.count() as f64,
+        );
+    }
+    let max = read("/proc/self/limits");
+    let max = max.lines().find_map(|l| {
+        l.strip_prefix("Max open files")?
+            .split_whitespace()
+            .next()?
+            .parse::<f64>()
+            .ok()
+    });
+    if let Some(v) = max {
+        put(
+            "process_max_fds",
+            "gauge",
+            "Maximum number of open file descriptors.",
+            v,
+        );
+    }
+    out
+}
+
 fn label(v: &str) -> String {
     v.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n")
 }
@@ -112,6 +204,7 @@ pub fn render(listeners: &[Arc<Node>], chains: &[(String, Arc<Vec<Hop>>)]) -> St
          ghost_build_info{{version=\"{}\"}} 1\n",
         env!("CARGO_PKG_VERSION")
     );
+    out += &process();
     let get = |c: &AtomicU64| c.load(Relaxed);
     type Field = fn(&Stats) -> &AtomicU64;
     let families: [(&str, &str, &str, Field); 8] = [

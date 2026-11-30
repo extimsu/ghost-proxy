@@ -48,6 +48,7 @@ metrics:
   enabled: true
   serviceMonitor: {enabled: true, labels: {release: prometheus}}
   prometheusRule: {enabled: true}
+  grafanaDashboard: {enabled: true, namespace: monitoring, annotations: {grafana_folder: Proxies}}
 service:
   type: LoadBalancer
   loadBalancerSourceRanges: [203.0.113.0/24]

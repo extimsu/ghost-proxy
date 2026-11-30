@@ -276,6 +276,21 @@ fn parse_node(v: &str) -> Node {
     Node::parse(v).unwrap_or_else(|e| die(&e))
 }
 
+/// Whether a proxy password to or from this node would cross the network readable: no TLS, QUIC or
+/// keyed KCP, and an address other than loopback.
+fn cleartext(n: &Node) -> bool {
+    let open = match n.transport {
+        Transport::Quic => false,
+        // KCP with no key (or crypt=none) is encrypted with a key everyone knows
+        Transport::Kcp => n.param("kcp.key").unwrap_or("").is_empty() || n.param("kcp.crypt") == Some("none"),
+        _ => !n.tls,
+    };
+    let host = split_host_port(&n.addr).map_or("", |(h, _)| h);
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let local = host == "localhost" || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback());
+    open && !local
+}
+
 fn check_listener(n: &mut Node, chain: &[Vec<Node>], env_auth: &Option<(String, String)>) {
     let last_socks5 = chain.last().is_some_and(|h| h.iter().all(|n| n.scheme == "socks5"));
     let targets_ok = |n: &Node| !n.targets.is_empty() && n.targets.iter().all(|t| split_host_port(t).is_some());
@@ -346,6 +361,19 @@ fn check_listener(n: &mut Node, chain: &[Vec<Node>], env_auth: &Option<(String, 
     if n.scheme == "sshd" {
         ssh::setup(n, true).unwrap_or_else(|e| die(&e));
     }
+    if n.scheme != "sshd" && !n.users.is_empty() && cleartext(n) {
+        let fix = match n.transport {
+            Transport::Kcp => "set kcp.key= (and not kcp.crypt=none)",
+            _ => {
+                "use https://, socks5+tls://, wss:// or quic://, listen on 127.0.0.1, or keep it behind a proxy that terminates TLS"
+            }
+        };
+        log!(
+            "warning: {}://{} takes passwords in clear text, readable by anyone on the network: {fix}",
+            n.name(),
+            n.addr
+        );
+    }
 }
 
 fn check_chain_node(n: &mut Node) {
@@ -383,6 +411,17 @@ fn check_chain_node(n: &mut Node) {
     }
     if n.scheme == "sshd" {
         ssh::setup(n, false).unwrap_or_else(|e| die(&e));
+    }
+    if n.scheme != "sshd" && n.auth.is_some() && cleartext(n) {
+        let fix = match n.transport {
+            Transport::Kcp => "set kcp.key= (and not kcp.crypt=none)",
+            _ => "use https://, socks5+tls://, socks5+wss://, socks5+quic:// or sshd://",
+        };
+        log!(
+            "warning: chain node {}://{} gets the password in clear text, readable by anyone on the way: {fix}",
+            n.name(),
+            n.addr
+        );
     }
 }
 

@@ -97,6 +97,17 @@ metrics:
     nodeDownFor: 10m
     # Fire on more than this many failed logins per second (5 minute average).
     authFailureRate: 1
+  # A ConfigMap with the Grafana dashboard (dashboards/ghost-proxy.json), for Grafana's dashboard
+  # sidecar (kube-prometheus-stack has one): it loads ConfigMaps that carry `labels`.
+  grafanaDashboard:
+    enabled: false
+    # The sidecar's label; kube-prometheus-stack looks for grafana_dashboard: "1".
+    labels:
+      grafana_dashboard: "1"
+    # e.g. grafana_folder: Proxies (the sidecar's folderAnnotation)
+    annotations: {}
+    # Where the sidecar looks; by default only Grafana's own namespace. Empty: the release's.
+    namespace: ""
 
 service:
   enabled: true

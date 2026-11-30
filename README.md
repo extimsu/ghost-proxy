@@ -28,12 +28,13 @@ proxies over TLS, WebSocket, HTTP/2, QUIC, KCP or SSH, configured with `-L` (lis
   with failover and load balancing across servers (`a:1080,b:1080`) and split routing (`bypass=`).
   UDP goes through the chain too, inside the TCP tunnel to a SOCKS5 server
 - **Config files:** `-C proxy.yaml` sets up services, chains, users, rules and limits in one file
-- **Limits and metrics:** bandwidth and connection limits, Prometheus metrics (`-metrics`)
+- **Limits and metrics:** bandwidth and connection limits, Prometheus metrics (`-metrics`) and a
+  ready-made Grafana dashboard
 - **Robust:** TCP keepalive drops dead peers, connection caps per server and per client IP
 - **Container-ready:** a static binary of about 6 MB on an empty `scratch` image, running as non-root
   with a read-only filesystem
 - **Kubernetes:** a Helm chart with generated credentials, cert-manager TLS, Prometheus Operator
-  monitors and alerts, network policies and `helm test`
+  monitors and alerts, the Grafana dashboard, network policies and `helm test`
 
 ## Use cases
 

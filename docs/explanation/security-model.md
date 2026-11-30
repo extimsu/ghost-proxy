@@ -170,6 +170,12 @@ them, and everything else that is not itself encrypted. Use a TLS listener (`htt
 including the hops of a chain. A `ws://` listener behind a reverse proxy that terminates TLS is
 fine, as long as the stretch between the two is trusted.
 
+ghost-proxy logs a `warning:` line at startup for each listener and chain node whose password would
+cross the network this way, unless it is bound to or points at a loopback address. It still runs:
+the warning cannot see a TLS-terminating proxy in front. For clients that only speak plain HTTP to
+a proxy, run a ghost-proxy next to them on `127.0.0.1` that chains to the server over an encrypted
+transport.
+
 ### Credentials on the host
 
 `GHOST_AUTH` keeps the password out of `ps`, but root, and anyone who can run `docker inspect` or

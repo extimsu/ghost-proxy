@@ -155,6 +155,10 @@ Use them with `bypass=/etc/ghost/rules/<file>` or `admission=/etc/ghost/rules/<f
 | `metrics.prometheusRule.labels` | map | `{}` | Extra labels for the rule selector. |
 | `metrics.prometheusRule.nodeDownFor` | duration | `10m` | `for:` of `GhostProxyChainNodeFailing`. |
 | `metrics.prometheusRule.authFailureRate` | number | `1` | Threshold of `GhostProxyAuthFailures`, failed logins per second. |
+| `metrics.grafanaDashboard.enabled` | bool | `false` | Render the ConfigMap `<fullname>-dashboard` with the [Grafana dashboard](../how-to/operations.md#use-the-grafana-dashboard) under the key `ghost-proxy.json`. Needs `metrics.enabled`. |
+| `metrics.grafanaDashboard.labels` | map | `{grafana_dashboard: "1"}` | The label Grafana's dashboard sidecar looks for (kube-prometheus-stack's default). |
+| `metrics.grafanaDashboard.annotations` | map | `{}` | E.g. `grafana_folder: Proxies`, when the sidecar sets `folderAnnotation`. |
+| `metrics.grafanaDashboard.namespace` | string | `""` | The ConfigMap's namespace. The sidecar watches only Grafana's namespace unless it is told otherwise; empty means the release namespace. |
 
 Alerts (all filtered to the release namespace):
 
@@ -294,6 +298,7 @@ The test uses the first `http://` or `auto` listener (no TLS, no WebSocket trans
 | Certificate | `<fullname>` (Secret `<fullname>-tls`) | `tls.certManager.enabled` |
 | ServiceMonitor | `<fullname>` | `metrics.enabled` and `metrics.serviceMonitor.enabled` |
 | PrometheusRule | `<fullname>` | `metrics.enabled` and `metrics.prometheusRule.enabled` |
+| ConfigMap | `<fullname>-dashboard` (in `metrics.grafanaDashboard.namespace`) | `metrics.enabled` and `metrics.grafanaDashboard.enabled` |
 | PodDisruptionBudget | `<fullname>` | `podDisruptionBudget.enabled` |
 | NetworkPolicy | `<fullname>` | `networkPolicy.enabled` |
 | Pod (test hook) | `<fullname>-test` | `tests.enabled` and a suitable listener |

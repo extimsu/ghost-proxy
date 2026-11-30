@@ -9,7 +9,7 @@ Recipes for installing, running, monitoring and upgrading. For Kubernetes, see
 - [Run it with Docker Compose](#run-it-with-docker-compose)
 - [Run it as a systemd service](#run-it-as-a-systemd-service)
 - [Monitor with Prometheus](#monitor-with-prometheus)
-- [Build a Grafana dashboard](#build-a-grafana-dashboard)
+- [Use the Grafana dashboard](#use-the-grafana-dashboard)
 - [Read and search the logs](#read-and-search-the-logs)
 - [Keep the configuration in a file](#keep-the-configuration-in-a-file)
 - [Restart and change the configuration](#restart-and-change-the-configuration)
@@ -241,9 +241,48 @@ journal, instead of restarting it in a loop.
 again until the next failure, even if the node is still down. So `up == 0 for: 5m` on a single
 node may never fire. The failing-node alert above uses the counters instead.
 
-## Build a Grafana dashboard
+## Use the Grafana dashboard
 
-Useful panels (PromQL):
+The repository ships a dashboard for the metrics above:
+[`charts/ghost-proxy/dashboards/ghost-proxy.json`](../../charts/ghost-proxy/dashboards/ghost-proxy.json).
+It needs Grafana 10 or later and a Prometheus data source that scrapes `-metrics`.
+
+| Row | Panels |
+|---|---|
+| Overview | version, uptime, open tunnels, new tunnels per second, throughput, share of failed handshakes, resting chain nodes, memory |
+| Tunnels | new and open tunnels per listener, throughput to and from clients, failed handshakes, wrong credentials, refused destinations and dropped connections |
+| Chain | each node's state over time (up or resting), connections, failures and failure ratio per node |
+| Process | memory, CPU and file descriptors against their limit, per instance |
+
+At the top, pick the data source, and filter by `job`, `instance` and `listener`. The memory, CPU
+and file descriptor panels need Linux (the [`process_*` metrics](../reference/metrics.md#families)
+come from `/proc`).
+
+To import it by hand: in Grafana, **Dashboards → New → Import**, upload the file, and choose the
+Prometheus data source. Or provision it from a file:
+
+```yaml
+# /etc/grafana/provisioning/dashboards/ghost-proxy.yaml
+apiVersion: 1
+providers:
+  - name: ghost-proxy
+    type: file
+    options: {path: /var/lib/grafana/dashboards/ghost-proxy}   # put ghost-proxy.json there
+```
+
+In Kubernetes with kube-prometheus-stack, let the chart create it as a ConfigMap that Grafana's
+sidecar loads:
+
+```yaml
+metrics:
+  enabled: true
+  serviceMonitor: {enabled: true, labels: {release: kube-prometheus-stack}}
+  grafanaDashboard:
+    enabled: true
+    namespace: monitoring        # where Grafana runs, unless its sidecar searches all namespaces
+```
+
+To build your own panels, these queries are a start (PromQL):
 
 | Panel | Query |
 |---|---|
@@ -259,6 +298,8 @@ Useful panels (PromQL):
 | Failures per chain node | `sum by (node) (rate(ghost_chain_node_failures_total[5m]))` |
 | Chain node state | `ghost_chain_node_up` (state timeline, 0 = resting) |
 | Running version | `ghost_build_info` (label `version`) |
+| Memory | `process_resident_memory_bytes` |
+| CPU, in cores | `rate(process_cpu_seconds_total[5m])` |
 
 Byte counters grow while a tunnel is open, not only when it closes, so throughput panels are live.
 

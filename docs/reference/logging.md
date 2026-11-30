@@ -41,6 +41,8 @@ In the formats below:
 | 16 | `sshd <node>: unknown host key SHA256:<fingerprint> (set hostKey=, hostKeyFile= or insecureSkipHostKeyVerify=true)` | An `sshd` chain node's server presented a key that is not the expected one; the login fails. |
 | 17 | `accept <address>: <error>` | The OS refused to accept a connection, typically because the process is out of file descriptors. Retried after 100 ms. |
 | 18 | `error: <message>` followed by the usage text | A startup error; the process exits with code 2. See [Errors](errors.md). |
+| 19 | `warning: <listener> takes passwords in clear text, readable by anyone on the network: <fix>` | At startup, for an `auto`, `http` or `socks5` listener with users that is not encrypted (no TLS, QUIC or keyed KCP) and not bound to a loopback address. It keeps running. |
+| 20 | `warning: chain node <node> gets the password in clear text, readable by anyone on the way: <fix>` | At startup, for a chain node with `user:pass@` that is not encrypted and not on a loopback address. |
 
 Examples:
 
@@ -78,6 +80,7 @@ startup  ^listening (?P<listener>\w[\w+]*://\S+)(?: \(udp\))?$
 rtcp_up  ^listening rtcp://(?P<bound>\S+) \(on (?P<hop>\S+)\) -> (?P<target>\S+)$
 metrics  ^metrics http://(?P<addr>\S+)/metrics$
 fatal    ^error: (?P<message>.*)$
+warning  ^warning: (?P<message>.*)$
 bound_in ^(?P<peer>ADDR) -> bind (?P<bind>\S+) -> (?P<client>ADDR)(?: (?P<user>.+))?$
 tunnel   ^(?P<client>ADDR)(?: (?P<user>.+?))? -> (?P<listener>\w[\w+]*://\S+) -> (?P<target>(?:udp |bind )?\S+)$
 fwd_in   ^(?P<peer>\S+) -> rtcp://(?P<addr>\S+) -> (?P<target>\S+)$

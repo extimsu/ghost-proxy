@@ -6,6 +6,19 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- A Grafana dashboard, `charts/ghost-proxy/dashboards/ghost-proxy.json`: tunnels, throughput,
+  failures, chain node state and process resources, filtered by job, instance and listener. The
+  Helm chart renders it as a ConfigMap for Grafana's sidecar with
+  `metrics.grafanaDashboard.enabled`.
+- A startup warning for every listener that takes passwords, and every chain node that sends one,
+  in clear text (`http`, `socks5`, `ws`, `mws`, `h2c`, or `kcp` without `kcp.key=`) on an address
+  other than loopback. The line says how to encrypt it.
+- The standard `process_*` metrics: `process_start_time_seconds` everywhere, and on Linux
+  `process_cpu_seconds_total`, `process_resident_memory_bytes`, `process_virtual_memory_bytes`,
+  `process_open_fds` and `process_max_fds`.
+
 ## [0.3.0] - 2026-11-30
 
 ### Added

@@ -248,6 +248,39 @@ fn auth_token_is_base64_of_user_colon_pass() {
 }
 
 #[test]
+fn cleartext_passwords_are_spotted() {
+    let open = |u: &str| cleartext(&Node::parse(u).unwrap());
+    for u in [
+        "http://:8080",
+        "socks5://0.0.0.0:1080",
+        "ws://10.0.0.5:80",
+        "socks5://vps.example.com:1080",
+        "http://[2001:db8::1]:3128",
+    ] {
+        assert!(open(u), "{u} is cleartext");
+    }
+    for u in [
+        "http://127.0.0.1:8080",
+        "socks5://localhost:1080",
+        "http://[::1]:8080",
+        "https://:8443",
+        "socks5+wss://vps:443",
+    ] {
+        assert!(!open(u), "{u} is not cleartext");
+    }
+    #[cfg(feature = "h2")]
+    assert!(open("socks5+h2c://vps:80") && !open("socks5+h2://vps:443"));
+    #[cfg(feature = "quic")]
+    assert!(!open("socks5+quic://vps:443"));
+    #[cfg(feature = "kcp")]
+    {
+        assert!(open("socks5+kcp://vps:8388"), "no key: a key everyone knows");
+        assert!(!open("socks5+kcp://vps:8388?kcp.key=secret"));
+        assert!(open("socks5+kcp://vps:8388?kcp.key=secret&kcp.crypt=none"));
+    }
+}
+
+#[test]
 fn split_host_port_cases() {
     assert_eq!(split_host_port("example.com:443"), Some(("example.com", 443)));
     assert_eq!(split_host_port("1.2.3.4:0"), Some(("1.2.3.4", 0)));
@@ -2000,8 +2033,21 @@ async fn listener_counters_track_tunnels_bytes_and_failures() {
         format!("ghost_build_info{{version=\"{}\"}} 1", env!("CARGO_PKG_VERSION")),
         "# TYPE ghost_listener_connections_total counter".to_string(),
         "# TYPE ghost_listener_connections_active gauge".to_string(),
+        "# TYPE process_start_time_seconds gauge".to_string(),
     ] {
         assert!(text.lines().any(|t| t == line), "missing {line:?} in\n{text}");
+    }
+    let value = |name: &str| {
+        text.lines()
+            .find_map(|l| l.strip_prefix(name)?.strip_prefix(' ')?.parse::<f64>().ok())
+            .unwrap_or(-1.0)
+    };
+    assert!(value("process_start_time_seconds") > 1.7e9, "{text}");
+    if cfg!(target_os = "linux") {
+        assert!(value("process_resident_memory_bytes") > 1e6, "{text}");
+        assert!(value("process_cpu_seconds_total") >= 0.0, "{text}");
+        assert!(value("process_open_fds") >= 3.0, "{text}");
+        assert!(value("process_max_fds") >= value("process_open_fds"), "{text}");
     }
 }
 
@@ -2070,7 +2116,7 @@ fn metrics_render_chain_nodes_and_escape_labels() {
         assert!(text.lines().any(|t| t == line), "missing {line:?} in\n{text}");
     }
     // every sample of a family follows its own TYPE line
-    let types: Vec<&str> = text.lines().filter_map(|l| l.strip_prefix("# TYPE ")).collect();
+    let types: Vec<&str> = text.lines().filter_map(|l| l.strip_prefix("# TYPE ghost_")).collect();
     assert_eq!(types.len(), 12);
     let mut n = node("http://h:1");
     n.addr = "a\"b\\c\nd".into();

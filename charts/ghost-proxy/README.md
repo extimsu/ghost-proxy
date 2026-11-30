@@ -34,6 +34,7 @@ service:
 metrics:
   enabled: true
   serviceMonitor: {enabled: true}
+  grafanaDashboard: {enabled: true}   # for the Grafana sidecar of kube-prometheus-stack
 ```
 
 Documentation:
