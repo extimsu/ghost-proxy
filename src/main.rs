@@ -23,6 +23,7 @@ mod limits;
 mod metrics;
 mod mux;
 mod node;
+mod passwd;
 mod quic;
 mod rules;
 mod server;
@@ -58,11 +59,13 @@ use tokio::time::timeout;
 const USAGE: &str = "\
 Usage: ghost-proxy -L <listen-node> [-L ...] [-F <chain-node> ...] [-metrics [host]:port]
        ghost-proxy -C <config.yaml> [-metrics [host]:port]
+       ghost-proxy -hash < password-file    (prints an argon2id hash of the password)
        ghost-proxy -h | --help | -V | --version
 
 Proxy listeners (auto/http/socks5/https) require credentials: put user:pass@ in
 the node, list users in authFile=, or set GHOST_AUTH=user:pass (preferred over
 user:pass@: not visible in `ps`). Passwords must be at least 12 characters.
+In authFile= and GHOST_AUTH a password may be stored as its hash from -hash.
 
 Listen nodes (-L):
   [auto://][user:pass@][host]:port              HTTP + SOCKS5 on one port (auto-detected)
@@ -161,13 +164,36 @@ pub fn err(msg: impl Into<String>) -> io::Error {
     io::Error::other(msg.into())
 }
 
+/// Padded standard base64, as HTTP Basic sends it; None if `s` is anything else.
+pub fn unbase64(s: &str) -> Option<Vec<u8>> {
+    let s = s.as_bytes();
+    if !s.len().is_multiple_of(4) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(s.len() / 4 * 3);
+    for (k, q) in s.chunks(4).enumerate() {
+        let pad = q.iter().rev().take_while(|&&c| c == b'=').count();
+        if pad > 2 || (pad > 0 && k + 1 != s.len() / 4) {
+            return None;
+        }
+        let mut n = 0u32;
+        for &c in &q[..4 - pad] {
+            n = n << 6 | BASE64.iter().position(|&t| t == c)? as u32;
+        }
+        out.extend_from_slice(&(n << (6 * pad)).to_be_bytes()[1..4 - pad]);
+    }
+    Some(out)
+}
+
 pub fn split_host_port(s: &str) -> Option<(&str, u16)> {
     let (h, p) = s.rsplit_once(':')?;
     Some((h.trim_start_matches('[').trim_end_matches(']'), p.parse().ok()?))
 }
 
+const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
 pub fn base64(data: &[u8]) -> String {
-    pub const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const T: &[u8; 64] = BASE64;
     let mut out = String::new();
     for c in data.chunks(3) {
         let b = |i: usize| *c.get(i).unwrap_or(&0) as u32;
@@ -272,6 +298,26 @@ pub struct Setup {
     pub metrics: Option<String>,
 }
 
+/// `-hash`: the argon2id hash of the password on stdin (one line), for authFile= or GHOST_AUTH.
+fn hash_stdin() {
+    use std::io::IsTerminal;
+    if io::stdin().is_terminal() {
+        die(
+            "-hash reads the password from a pipe, so that it is not echoed: read -rs p; printf %s \"$p\" | ghost-proxy -hash",
+        );
+    }
+    let mut p = String::new();
+    io::stdin()
+        .read_line(&mut p)
+        .unwrap_or_else(|e| die(&format!("stdin: {e}")));
+    let p = p.strip_suffix('\n').unwrap_or(&p);
+    let p = p.strip_suffix('\r').unwrap_or(p);
+    if p.len() < MIN_PASSWORD || p.len() > 255 {
+        die(&format!("password must be {MIN_PASSWORD}-255 bytes"));
+    }
+    println!("{}", passwd::hash(p.as_bytes()).unwrap_or_else(|e| die(&e.to_string())));
+}
+
 fn parse_node(v: &str) -> Node {
     Node::parse(v).unwrap_or_else(|e| die(&e))
 }
@@ -319,7 +365,9 @@ fn check_listener(n: &mut Node, chain: &[Vec<Node>], env_auth: &Option<(String, 
                 if u.is_empty() || u.len() > 255 {
                     die("username must be 1-255 bytes");
                 }
-                if p.len() < MIN_PASSWORD || p.len() > 255 {
+                if passwd::is_hash(p) {
+                    passwd::check_hash(p).unwrap_or_else(|e| die(&format!("user {u:?}: {e}")));
+                } else if p.len() < MIN_PASSWORD || p.len() > 255 {
                     die(&format!("password must be {MIN_PASSWORD}-255 bytes (user {u:?})"));
                 }
                 if n.users[..i].iter().any(|(other, _)| other == u) {
@@ -439,6 +487,7 @@ async fn main() {
         match flag.as_str() {
             "-h" | "--help" => return println!("{USAGE}"),
             "-V" | "--version" => return println!("ghost-proxy {}", env!("CARGO_PKG_VERSION")),
+            "-hash" | "--hash" => return hash_stdin(),
             "-L" => s.listen.push((parse_node(&value()), 0)),
             "-F" => s.chains[0].1.push(vec![parse_node(&value())]),
             "-C" => config = Some(value()),

@@ -35,6 +35,12 @@ Credentials come from one of three places: `user:pass@` in the listener URL, `au
 neither. Passwords are compared in constant time: the comparison takes as long whatever the
 guess, so its timing reveals neither how much of a guess was right nor how long the password is.
 
+Each of those may hold an argon2id hash of the password instead of the password itself
+(`ghost-proxy -hash`). Someone who reads the users file, the environment or the Kubernetes Secret
+then gets a hash that is slow to guess from, not a working password. It does not change what
+crosses the network: a client always sends the password itself, which is why plain listeners
+need TLS in front of them (see below).
+
 Two optional checks can be stacked on top of the password:
 
 - `admission=` drops connections from addresses that are not allowed, before anything is read.

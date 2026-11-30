@@ -207,6 +207,30 @@ volumes:
   - ./users:/etc/ghost/users:ro
 ```
 
+## Store passwords as hashes
+
+So that the users file, the `GHOST_AUTH` variable or a Kubernetes Secret no longer holds the
+passwords themselves:
+
+1. Hash each password. `-hash` reads it from a pipe, so that it is not echoed or kept in the shell
+   history:
+
+   ```sh
+   read -rs p; printf %s "$p" | ghost-proxy -hash; unset p
+   # $argon2id$v=19$m=19456,t=2,p=1$...
+   ```
+
+2. Put the hash where the password was: in the users file (`alice $argon2id$...`), in
+   `GHOST_AUTH=alice:$argon2id$...` (quote it in a shell: it contains `$`), in a `-C` file's
+   `password:`, or in the Helm chart's `auth.users[].password`.
+
+3. Give the clients the password as before.
+
+Plain and hashed users can be mixed in one file. The first login of a hashed user takes about
+15 ms more; later ones cost the same as before. Hashing does not encrypt anything on the wire:
+over a plain `http://` or `socks5://` listener the password is still readable, so
+[use TLS](#encrypt-the-proxy-with-tls) as well. Details: [password hashes](../reference/parameters.md#password-hashes).
+
 ## Add, change or revoke a user
 
 The file is read at startup only.

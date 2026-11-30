@@ -18,6 +18,7 @@ configuration file with `-C` (see [Config file](#config-file)).
 | `-F` | a [node URL](node-url.md) | yes; optional | Add a hop to the chain. Hops are used in the order given. A hop may list several interchangeable nodes: `host1:port,host2:port`. |
 | `-C` | a file path | no; the last one wins | Read listeners, chains and metrics from a gost v3 YAML or JSON file. Cannot be combined with `-L` or `-F` (`-C cannot be combined with -L or -F`). |
 | `-metrics`, `--metrics` | `[host]:port` | no; the last one wins | Serve [Prometheus metrics](metrics.md) at `http://host:port/metrics`. `:9100` means `0.0.0.0:9100`. With `-C`, it takes the place of the file's `metrics.addr`. |
+| `-hash`, `--hash` | the password on stdin | — | Print an argon2id hash of the password to stdout and exit with code `0`. Reads one line; a trailing newline is not part of the password. The password must be 12–255 bytes. Refuses to read from a terminal, where the password would be echoed: pipe it in. See [stored hashes](parameters.md#password-hashes). |
 | `-h`, `--help` | — | — | Print the usage text to stdout and exit with code `0`. |
 | `-V`, `--version` | — | — | Print `ghost-proxy <version>` to stdout and exit with code `0`. |
 
@@ -32,7 +33,7 @@ Every `-F` hop applies to every `-L` listener, except for destinations that matc
 
 | Variable | Meaning |
 |---|---|
-| `GHOST_AUTH=user:password` | The credentials of every proxy listener that has neither `user:pass@` in its URL nor `authFile=`. A listener with its own credentials accepts only those: `GHOST_AUTH` does not apply to it. Split at the first `:`, so the password may contain `:`. If the variable is set, it must contain a `:`, even when no listener needs it: `GHOST_AUTH=` (empty) is an error. |
+| `GHOST_AUTH=user:password` | The credentials of every proxy listener that has neither `user:pass@` in its URL nor `authFile=`. A listener with its own credentials accepts only those: `GHOST_AUTH` does not apply to it. Split at the first `:`, so the password may contain `:`. The password may be a [hash](parameters.md#password-hashes) from `-hash`. If the variable is set, it must contain a `:`, even when no listener needs it: `GHOST_AUTH=` (empty) is an error. |
 
 Prefer `GHOST_AUTH` to `user:pass@` on a listener: the command line is visible to every local user
 in `ps`, the environment is not.

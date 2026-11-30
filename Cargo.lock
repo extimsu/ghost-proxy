@@ -779,6 +779,7 @@ name = "ghost-proxy"
 version = "0.3.1"
 dependencies = [
  "aes 0.8.4",
+ "argon2",
  "bytes",
  "h2",
  "http",
@@ -787,6 +788,7 @@ dependencies = [
  "rcgen",
  "ring",
  "russh",
+ "sha2",
  "snap",
  "socket2",
  "tokio",

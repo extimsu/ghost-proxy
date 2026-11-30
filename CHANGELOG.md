@@ -6,6 +6,13 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Passwords can be stored as argon2id hashes in `authFile=`, `GHOST_AUTH`, `-C` config files and
+  the Helm chart's `auth.users`; `ghost-proxy -hash` makes one from a password on stdin. Clients
+  still log in with the password. A user's first login runs argon2 (about 15 ms); later logins
+  are checked against a cache in memory and cost what a plain password does.
+
 ## [0.3.1] - 2026-11-30
 
 ### Added

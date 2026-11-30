@@ -331,7 +331,10 @@ pub async fn http_serve(c: Stream, node: &Node, chain: &[Hop]) -> io::Result<Ses
             .and_then(|v| v.split_once(' '))
             .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("basic"))
             .map(|(_, t)| t.trim());
-        user = given.and_then(|t| node.user_by_token(t)).map(str::to_string);
+        user = match given {
+            Some(t) => node.login_basic(t).await,
+            None => None,
+        };
         if user.is_none() {
             let resp = "HTTP/1.1 407 Proxy Authentication Required\r\n\
                         Proxy-Authenticate: Basic realm=\"ghost-proxy\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
@@ -421,7 +424,7 @@ pub async fn socks5_serve(mut c: Stream, node: &Node, chain: &[Hop], link: (IpAd
         c.read_exact(&mut u).await?;
         let mut p = vec![0u8; c.read_u8().await? as usize];
         c.read_exact(&mut p).await?;
-        user = node.user_by_password(&u, &p).filter(|_| ver == 1).map(str::to_string);
+        user = node.login(&u, &p).await.filter(|_| ver == 1);
         send(&mut c, &[1, user.is_none() as u8]).await?;
         if user.is_none() {
             return Err(auth_failed("socks5: authentication failed"));

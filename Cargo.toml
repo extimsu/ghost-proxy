@@ -12,6 +12,9 @@ categories = ["command-line-utilities", "network-programming"]
 
 [dependencies]
 socket2 = { version = "0.6", features = ["all"] }
+# Passwords stored as hashes (`ghost-proxy -hash`); both crates are pure Rust.
+argon2 = { version = "0.6", default-features = false, features = ["alloc", "password-hash"] }
+sha2 = { version = "0.11", default-features = false }
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "net", "io-util", "macros", "time", "signal", "sync"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"], optional = true }
 webpki-roots = { version = "1.0.12", optional = true }

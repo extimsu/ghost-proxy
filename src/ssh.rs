@@ -299,11 +299,8 @@ mod imp {
             if banned(self.peer.ip()) {
                 return Ok(self.reject());
             }
-            match self.node.user_by_password(user.as_bytes(), password.as_bytes()) {
-                Some(u) => {
-                    let u = u.to_string();
-                    Ok(self.accept(&u))
-                }
+            match self.node.login(user.as_bytes(), password.as_bytes()).await {
+                Some(u) => Ok(self.accept(&u)),
                 None => Ok(self.reject()),
             }
         }

@@ -126,6 +126,38 @@ alice  correct-horse-battery
 bob    another-long-password
 ```
 
+### Password hashes
+
+A password in `authFile=`, `GHOST_AUTH`, a `-C` config file or the Helm chart's `auth.users` may
+be stored as an argon2id hash instead, as `ghost-proxy -hash` prints it:
+
+```sh
+read -rs p; printf %s "$p" | ghost-proxy -hash
+# $argon2id$v=19$m=19456,t=2,p=1$1eeUFhMnYC1J0Tn1Nyj+BQ$JSU50k7eAFPQ7JDEeYiplYsClhxsv33x2CFX50hbO4E
+```
+
+```
+# /etc/ghost/users
+alice  $argon2id$v=19$m=19456,t=2,p=1$1eeUFhMnYC1J0Tn1Nyj+BQ$JSU50k7eAFPQ7JDEeYiplYsClhxsv33x2CFX50hbO4E
+bob    a-plain-password
+```
+
+- A stored password that starts with `$argon2` is a hash in the PHC string format, as `-hash`
+  prints it (argon2id, 19 MiB, 2 passes). A malformed one stops the program at startup
+  (`user "alice": not an argon2 hash (...)`). The 12-byte minimum applies to the password
+  that `-hash` reads, not to the hash.
+- Clients log in with the password, not the hash: sending the hash as the password fails.
+- Checking a hash takes about 19 MiB and 15 ms of one core. After a user has logged in once, the
+  proxy remembers that password (as its SHA-256, in memory) and later logins cost no more than a
+  plain password. A wrong password always costs a full check, at most four at a time.
+- When some users are hashed, a login with an unknown user name is checked against one of the
+  hashes too, so that the time taken does not reveal which names exist.
+- Do not put a hash in a `user:pass@` URL: it can contain `/` and `+`.
+
+A hash protects the stored file, not the connection: clients still send the password itself, so
+on a plain listener it crosses the network readable. See
+[encrypt the proxy with TLS](../how-to/security.md#encrypt-the-proxy-with-tls).
+
 The users are added to any `user:pass@` in the URL. A listener with `authFile=` or `user:pass@`
 does **not** accept `GHOST_AUTH`. Every user must satisfy the usual rules: username 1–255 bytes,
 password 12–255 bytes, no username twice. Neither may contain whitespace (it separates the

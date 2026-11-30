@@ -150,6 +150,34 @@ fn credentials_are_mandatory_and_validated() {
     );
     fails_with(&["-L", ":1"], Some("no-colon"), "GHOST_AUTH must be user:pass");
     fails_with(&["-L", "u@:1"], None, "password must be");
+    fails_with(&["-L", ":1"], Some("u:$argon2id$v=19$broken"), "not an argon2 hash");
+}
+
+#[test]
+fn hash_prints_an_argon2id_hash_of_stdin() {
+    let hash = |input: &str| {
+        let mut c = Command::new(BIN)
+            .arg("-hash")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        c.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+        c.wait_with_output().unwrap()
+    };
+    let out = hash("correct-horse-battery\n");
+    let h = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        out.status.success() && h.starts_with("$argon2id$v=19$m=19456,t=2,p=1$"),
+        "{h}"
+    );
+    assert_ne!(
+        h,
+        String::from_utf8(hash("correct-horse-battery").stdout).unwrap(),
+        "salted"
+    );
+    assert_eq!(hash("too-short").status.code(), Some(2));
 }
 
 #[test]

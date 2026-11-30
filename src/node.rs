@@ -29,7 +29,7 @@ pub struct Node {
     pub ssh_conn: Arc<crate::ssh::Pool>,    // sshd chain node: its shared connection
     pub auth: Option<(String, String)>,     // from the URL; what a chain hop sends
     pub users: Vec<(String, String)>,       // who a listener lets in
-    pub tokens: Vec<String>,                // base64(user:pass) per user, for HTTP Basic
+    pub tokens: Vec<Option<String>>,        // base64(user:pass) per plain-password user, for HTTP Basic
     pub addr: String,
     pub addrs: Vec<String>,     // -F only: every address of the hop, `addr` is the first
     pub target: Option<String>, // the first of `targets`
@@ -306,7 +306,7 @@ impl Node {
         self.tokens = self
             .users
             .iter()
-            .map(|(u, p)| base64(format!("{u}:{p}").as_bytes()))
+            .map(|(u, p)| (!crate::passwd::is_hash(p)).then(|| base64(format!("{u}:{p}").as_bytes())))
             .collect();
     }
 
@@ -319,22 +319,51 @@ impl Node {
     pub fn user_by_token(&self, given: &str) -> Option<&str> {
         let mut found = None;
         for (i, t) in self.tokens.iter().enumerate() {
-            if ct_eq(given.as_bytes(), t.as_bytes()) {
+            if t.as_ref().is_some_and(|t| ct_eq(given.as_bytes(), t.as_bytes())) {
                 found = Some(i);
             }
         }
         found.map(|i| self.users[i].0.as_str())
     }
 
-    /// The user with these SOCKS5 credentials; constant-time like `user_by_token`.
+    /// The plain-password user with these credentials; constant-time like `user_by_token`.
+    /// Hashed users never match here: their hash is not their password.
     pub fn user_by_password(&self, user: &[u8], pass: &[u8]) -> Option<&str> {
         let mut found = None;
         for (i, (u, p)) in self.users.iter().enumerate() {
-            if ct_eq(user, u.as_bytes()) & ct_eq(pass, p.as_bytes()) {
+            if ct_eq(user, u.as_bytes()) & ct_eq(pass, p.as_bytes()) & !crate::passwd::is_hash(p) {
                 found = Some(i);
             }
         }
         found.map(|i| self.users[i].0.as_str())
+    }
+
+    /// The user with these credentials, plain or hashed (SOCKS5, SSH and HTTP Basic logins).
+    pub async fn login(&self, user: &[u8], pass: &[u8]) -> Option<String> {
+        if let Some(u) = self.user_by_password(user, pass) {
+            return Some(u.to_string());
+        }
+        // An unknown user still costs an argon2 run when there are hashed users, so that the
+        // time taken does not tell which user names exist.
+        let mut pick = None;
+        for (u, p) in &self.users {
+            if crate::passwd::is_hash(p) && (pick.is_none() || u.as_bytes() == user) {
+                pick = Some((u, p));
+            }
+        }
+        let (u, h) = pick?;
+        let ok = crate::passwd::verify(h, pass).await && u.as_bytes() == user;
+        ok.then(|| u.clone())
+    }
+
+    /// The user of an HTTP `Proxy-Authorization: Basic` token.
+    pub async fn login_basic(&self, token: &str) -> Option<String> {
+        if let Some(u) = self.user_by_token(token) {
+            return Some(u.to_string());
+        }
+        let raw = unbase64(token)?;
+        let colon = raw.iter().position(|&b| b == b':')?;
+        self.login(&raw[..colon], &raw[colon + 1..]).await
     }
 }
 

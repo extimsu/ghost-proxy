@@ -53,6 +53,8 @@ auth:
   users: []
   #  - name: alice
   #    password: "at-least-12-characters"
+  #  - name: bob    # or the password's hash: printf %s "$p" | ghost-proxy -hash
+  #    password: "$argon2id$v=19$m=19456,t=2,p=1$..."
   # Or mount an existing Secret with a key "users" (gost's "user password" format) instead.
   usersSecret: ""
 

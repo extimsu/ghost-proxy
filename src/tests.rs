@@ -1344,6 +1344,64 @@ fn parse_size_units() {
     }
 }
 
+#[tokio::test]
+async fn hashed_passwords_log_in_and_are_never_passwords_themselves() {
+    let h = crate::passwd::hash(b"correct-horse-battery").unwrap();
+    assert!(
+        crate::passwd::is_hash(&h) && crate::passwd::check_hash(&h).is_ok(),
+        "{h}"
+    );
+    let f = TempFile::new(&format!("alice {h}\nbob plain-password-12\n"));
+    let n = node(&format!("http://:1?authFile={}", f.path()));
+    let login = |u: &'static str, p: &'static str| n.login(u.as_bytes(), p.as_bytes());
+    assert_eq!(login("alice", "correct-horse-battery").await.as_deref(), Some("alice"));
+    assert_eq!(
+        login("alice", "correct-horse-battery").await.as_deref(),
+        Some("alice"),
+        "cached"
+    );
+    assert_eq!(login("alice", "correct-horse-batterY").await, None);
+    assert_eq!(
+        n.login(b"alice", h.as_bytes()).await,
+        None,
+        "the hash is not the password"
+    );
+    assert_eq!(login("bob", "plain-password-12").await.as_deref(), Some("bob"));
+    assert_eq!(login("mallory", "correct-horse-battery").await, None, "unknown user");
+    assert_eq!(
+        login("bob", "correct-horse-battery").await,
+        None,
+        "alice's password is not bob's"
+    );
+    // HTTP Basic: a hashed user has no precomputed token, not even an empty one
+    assert_eq!(n.user_by_token(""), None);
+    for (cred, who) in [
+        ("alice:correct-horse-battery".to_string(), Some("alice")),
+        (format!("alice:{h}"), None),
+        ("bob:plain-password-12".to_string(), Some("bob")),
+    ] {
+        assert_eq!(n.login_basic(&base64(cred.as_bytes())).await.as_deref(), who, "{cred}");
+    }
+    assert_eq!(n.login_basic("not base64!").await, None);
+    for bad in [
+        "$argon2id$v=19$m=19456,t=2,p=1$c2FsdA$",
+        "$argon2id$nonsense",
+        "$argon2x$v=19$m=1,t=1,p=1$c2FsdHNhbHQ$aGFzaA",
+    ] {
+        assert!(crate::passwd::check_hash(bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn unbase64_inverts_base64_and_rejects_the_rest() {
+    for s in ["", "a", "ab", "abc", "abcd", "u:p#ss:word", "\u{0}\u{ff}"] {
+        assert_eq!(unbase64(&base64(s.as_bytes())).as_deref(), Some(s.as_bytes()), "{s:?}");
+    }
+    for bad in ["a", "abc", "ab=c", "a===", "ab==cd==", "ab!d", "YQ=\n"] {
+        assert_eq!(unbase64(bad), None, "{bad:?}");
+    }
+}
+
 #[test]
 fn auth_file_adds_users() {
     let f = TempFile::new("# user password\nalice correct-horse-battery\n\nbob p#ss-word-with-hash\n");

@@ -101,10 +101,10 @@ An entry that is neither a string nor has both `secretName` and `key` fails with
 | Key | Type | Default | Meaning |
 |---|---|---|---|
 | `auth.existingSecret` | string | `""` | Use this Secret for `GHOST_AUTH` instead of creating one. |
-| `auth.existingSecretKey` | string | `GHOST_AUTH` | Its key. The value is `user:password` (password 12–255 bytes). |
+| `auth.existingSecretKey` | string | `GHOST_AUTH` | Its key. The value is `user:password` (password 12–255 bytes, or its argon2id hash). |
 | `auth.username` | string | `ghost` | User name for the generated Secret. Must not contain `:`. |
 | `auth.password` | string | `""` | Password for the generated Secret, at least 12 characters. Empty: 32 random letters and digits, generated on install. |
-| `auth.users` | list | `[]` | `[{name, password}]`. Rendered into the Secret `<fullname>-users` (key `users`) in gost's `user password` format and mounted at `/etc/ghost/users`. Names and passwords must not contain spaces. Passwords must be at least 12 characters. |
+| `auth.users` | list | `[]` | `[{name, password}]`. Rendered into the Secret `<fullname>-users` (key `users`) in gost's `user password` format and mounted at `/etc/ghost/users`. Names and passwords must not contain spaces. Passwords must be at least 12 characters, or be an argon2id hash from `ghost-proxy -hash` ([password hashes](parameters.md#password-hashes)). |
 | `auth.usersSecret` | string | `""` | Mount this existing Secret (key `users`) at `/etc/ghost/users` instead of rendering `auth.users`. |
 
 The generated Secret `<fullname>-auth`:
