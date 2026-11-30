@@ -84,9 +84,11 @@ compression, browser quirks. A proxy transport needs a small part of it: binary 
 directions, ping, pong and close. That part is a few hundred lines, and the only cryptography in
 it is the SHA-1 hash in the handshake, which proves nothing about security (it only shows that
 the server understood the request), so a short, tested implementation is enough. Writing it
-kept Ghost-Proxy at four dependencies. See [why only four dependencies](architecture.md#why-only-four-dependencies).
+kept the core of Ghost-Proxy at four dependencies. See
+[why so few dependencies](architecture.md#why-so-few-dependencies).
 
-It is tested against go-gost in both directions, for every transport, including large transfers.
+It is tested against go-gost in both directions, for every WebSocket transport, including large
+transfers.
 
 ## Multiplexing: mws and mwss
 
@@ -158,6 +160,26 @@ on a TCP connection of its own:
 allows ten sessions, each with up to 1024 streams. A session can carry at most 1024 open streams;
 a `SYN` beyond that is answered with `FIN`.
 
+## The other multiplexed transports: h2, quic, kcp
+
+smux was gost's first way to share one connection among many tunnels. gost also has three others,
+and Ghost-Proxy speaks them on the same terms: one connection per first-hop chain node, shared by
+its tunnels, and on the listener each stream is a client of its own, exactly as described above.
+
+- **`h2` and `h2c`** carry each tunnel in an HTTP/2 stream, over TLS or in cleartext. HTTP/2 has
+  flow control per stream, so a slow tunnel only slows itself: no head-of-line blocking between
+  streams at this layer. A lost TCP packet still holds up every stream, since they share one TCP
+  connection. Reverse proxies and CDNs that speak HTTP/2 to their backends can carry it, if they
+  pass `CONNECT` or a `GET` that never ends.
+- **`quic`** carries each tunnel in a QUIC stream over UDP. Streams have their own flow control
+  and their own loss recovery, so a lost packet holds up only the stream it belonged to. QUIC
+  brings its own TLS 1.3 and keepalive. It needs UDP to get through, and since UDP cannot pass
+  through the TCP tunnel of earlier hops, a `quic` node must be the first hop.
+- **`kcp`** is a reliable protocol over UDP that resends lost packets sooner than TCP and does
+  not back off as much when it sees loss, trading bandwidth for latency on bad links. kcp-go,
+  which gost uses, adds encryption with a shared key and a compressed byte stream; the tunnels are
+  smux streams on top, so the head-of-line blocking of smux applies. First hop only, like `quic`.
+
 ## What each transport costs
 
 Throughput of one tunnel over loopback, transferring 500 MB (higher is better; real networks are
@@ -182,7 +204,8 @@ session's queues.
 | encryption, nothing else in the way | `socks5+tls` or `https` |
 | to pass a firewall that only allows web traffic, or to sit behind nginx/a CDN | `socks5+wss` (TLS in Ghost-Proxy) or `socks5+ws` (TLS in the reverse proxy) |
 | many short connections (browsing) set up quickly over a long-distance link | `socks5+mwss` |
-| big transfers alongside interactive traffic | `ws`/`wss`, not the multiplexed forms |
+| big transfers alongside interactive traffic | `ws`/`wss`, `h2` or `quic`, not the smux forms |
+| a lossy or long-distance link where UDP gets through | `quic`, or `kcp` |
 | to talk to existing gost servers or clients | any of them: they interoperate |
 
 ## Further reading

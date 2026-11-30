@@ -6,6 +6,44 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- HTTP/2 transports `h2` (over TLS) and `h2c` (cleartext): every tunnel is a stream of one HTTP/2
+  connection per chain node, a `CONNECT`, or a `GET` of `path=` when it is set.
+- QUIC transport `quic`: every tunnel is a stream of one QUIC connection per chain node (TLS 1.3,
+  ALPN `h3` / `quic/v1`). A QUIC chain node must be in the first hop.
+- KCP transport `kcp`: KCP over UDP as kcp-go frames it (AES packet encryption keyed by `kcp.key`,
+  snappy compression unless `kcp.nocomp=true`), with smux streams on one session; `kcp.crypt=`,
+  `kcp.mode=`, `kcp.mtu=`, `kcp.sndwnd=`, `kcp.rcvwnd=`. Peers that send FEC are understood.
+  A KCP chain node must be in the first hop.
+- `sshd://` listeners: an SSH server for port forwarding (`ssh -L`, `ssh -W`, `ProxyJump`), with
+  password logins and `authorizedKeys=`; its host key comes from `privateKeyFile=`. Shells and
+  remote forwarding are refused.
+- `sshd://` chain nodes: any SSH server that allows TCP forwarding, OpenSSH included, with a
+  password or `privateKeyFile=`. The server's key is checked against `hostKey=` (a SHA256
+  fingerprint or a public key), `hostKeyFile=` (default `~/.ssh/known_hosts`), or not at all with
+  `insecureSkipHostKeyVerify=true`. A node's tunnels share one SSH connection.
+- UDP through a chain: `udp://` forwards and SOCKS5 UDP ASSOCIATE work with `-F`. Datagrams go in a
+  UDP-over-TCP tunnel (SOCKS5 command `0xF3`) to the chain's last hop, which must be `socks5://`
+  with `udp=true`; such servers accept the tunnel.
+- `-C FILE`: a YAML (or JSON) config file with services, chains, hops, authers, bypasses,
+  admissions, limiters, climiters and metrics. Unknown keys are errors that name their place.
+  Metrics of a named chain carry a `chain` label.
+- Cargo features `yaml`, `h2`, `quic`, `kcp` and `ssh`, all on by default.
+
+### Changed
+
+- The minimum Rust version is 1.89 (was 1.85), for the SSH library.
+- The SSH library, russh 0.65.4, is vendored under `vendor/russh` with a two-line fix: it never
+  freed a channel that its own side closed first (about 3 KB per tunnel, found by the load test).
+  The fix is proposed upstream as russh#838; the vendored copy goes when a release has it.
+- The default binary is about 6 MB (was about 2 MB) with the new transports;
+  `--no-default-features` still builds the small one.
+- `udp://` forwards and `udp=true` listeners can be used with `-F` (they were an error).
+- A SOCKS5 UDP request on a listener without `udp=true` is logged as
+  `socks5: UDP is not enabled (udp=true)` (was `UDP ASSOCIATE is not enabled`), and a `udp://`
+  session's log line shows the target as configured instead of its resolved address.
+
 ## [0.2.1] - 2026-11-30
 
 ### Changed

@@ -66,10 +66,18 @@ mod imp {
         let mut cfg = builder
             .with_single_cert(load_certs(cert)?, load_key(key)?)
             .map_err(|e| format!("{cert}: {e}"))?;
-        if n.scheme == "http" || n.transport != crate::Transport::Tcp {
-            cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
-        }
+        cfg.alpn_protocols = alpn(n);
         Ok(Arc::new(cfg))
+    }
+
+    /// HTTP/2 for h2, HTTP/1.1 for everything else that is HTTP underneath.
+    fn alpn(n: &Node) -> Vec<Vec<u8>> {
+        match n.transport {
+            crate::Transport::H2 => vec![b"h2".to_vec()],
+            crate::Transport::Quic => vec![b"h3".to_vec(), b"quic/v1".to_vec()],
+            crate::Transport::Tcp if n.scheme != "http" => vec![],
+            _ => vec![b"http/1.1".to_vec()],
+        }
     }
 
     /// caFile (default: public CAs) to trust the hop; certFile + keyFile as a client certificate.
@@ -86,9 +94,7 @@ mod imp {
             (None, None) => builder.with_no_client_auth(),
             _ => return Err(format!("chain node {}: certFile= and keyFile= go together", n.addr)),
         };
-        if n.scheme == "http" || n.transport != crate::Transport::Tcp {
-            cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
-        }
+        cfg.alpn_protocols = alpn(n);
         Ok(Arc::new(cfg))
     }
 

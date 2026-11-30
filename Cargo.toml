@@ -2,7 +2,7 @@
 name = "ghost-proxy"
 version = "0.2.1"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.89"
 description = "Small, fast HTTP / SOCKS5 / TLS proxy and TCP tunnel with a gost-compatible command line"
 license = "MIT"
 repository = "https://github.com/extimsu/ghost-proxy"
@@ -15,11 +15,31 @@ socket2 = { version = "0.6", features = ["all"] }
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "net", "io-util", "macros", "time", "signal", "sync"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"], optional = true }
 webpki-roots = { version = "1.0.12", optional = true }
+bytes = { version = "1.11", optional = true }
+h2 = { version = "0.4.21", optional = true }
+http = { version = "1.5", optional = true }
+aes = { version = "0.8.4", optional = true }
+kcp = { version = "0.6", optional = true }
+ring = { version = "0.17", optional = true }
+snap = { version = "1.1", optional = true }
+russh = { version = "0.65", default-features = false, features = ["ring"], optional = true }
+quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring"], optional = true }
+yaml-rust2 = { version = "0.13.2", default-features = false, optional = true }
 
 [features]
-default = ["tls"]
+default = ["tls", "yaml", "h2", "quic", "kcp", "ssh"]
 # https:// and socks5+tls:// listeners and chain hops. Build with --no-default-features to drop it.
 tls = ["dep:tokio-rustls", "dep:webpki-roots"]
+# h2:// and h2c:// transports (HTTP/2 streams).
+h2 = ["dep:h2", "dep:http", "dep:bytes"]
+# quic:// transport (QUIC streams), needs TLS.
+quic = ["tls", "dep:quinn"]
+# sshd:// listeners and chain nodes: port forwarding over SSH (direct-tcpip).
+ssh = ["dep:russh"]
+# kcp:// transport (KCP over UDP, as kcp-go with smux and snappy).
+kcp = ["dep:kcp", "dep:aes", "dep:ring", "dep:snap"]
+# -C: gost YAML / JSON config files.
+yaml = ["dep:yaml-rust2"]
 
 [profile.release]
 lto = true
@@ -29,3 +49,8 @@ strip = true
 [dev-dependencies]
 rcgen = { version = "0.14.10", default-features = false, features = ["ring", "pem"] }
 tokio = { version = "1.54.1", features = ["test-util"] }
+
+# russh 0.65.4 with a two-line fix for a memory leak: a channel this side closes first is never
+# freed (about 3 KB each). Upstream: Eugeny/russh#838. Drop this when a release has the fix.
+[patch.crates-io]
+russh = { path = "vendor/russh" }

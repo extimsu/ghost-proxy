@@ -1,14 +1,16 @@
 # How to forward ports
 
-Recipes for fixed port forwarding (`tcp://`, `udp://`), remote forwarding (`rtcp://`) and UDP
-through SOCKS5. How UDP relaying and BIND work is explained in
+Recipes for fixed port forwarding (`tcp://`, `udp://`), remote forwarding (`rtcp://`), UDP
+through SOCKS5 and through a chain, and SSH port forwarding (`sshd://`). How UDP relaying and BIND work is explained in
 [UDP and BIND](../explanation/udp-and-bind.md).
 
 - [Forward a TCP port](#forward-a-tcp-port)
 - [Forward a TCP port through a jump host](#forward-a-tcp-port-through-a-jump-host)
 - [Forward a range of ports](#forward-a-range-of-ports)
 - [Forward a UDP port (a DNS forwarder)](#forward-a-udp-port-a-dns-forwarder)
+- [Forward UDP through a chain](#forward-udp-through-a-chain)
 - [Relay UDP through SOCKS5](#relay-udp-through-socks5)
+- [Let SSH clients forward ports (an sshd listener)](#let-ssh-clients-forward-ports-an-sshd-listener)
 - [Expose SSH behind NAT through a server (remote forwarding)](#expose-ssh-behind-nat-through-a-server-remote-forwarding)
 - [Expose a local web server through a server](#expose-a-local-web-server-through-a-server)
 - [Run remote forwarding over TLS or WebSocket](#run-remote-forwarding-over-tls-or-websocket)
@@ -83,12 +85,44 @@ Each client address gets its own session and upstream socket. A session ends aft
 traffic (default `60s`): set `ttl=10s` for DNS, `ttl=5m` for games or VoIP. Several targets are
 allowed: `udp://:5353/1.1.1.1:53,8.8.8.8:53` spreads sessions over both.
 
-`udp://` relays directly: it cannot be combined with `-F`
-(`udp:// and udp=true relay directly and cannot be used with -F`). To send UDP through a server,
-run the `udp://` listener on that server. Like `tcp://`, it has no password, so restrict it with
-`admission=`.
+Without `-F`, `udp://` relays directly. To send UDP through a server, see the next recipe. Like
+`tcp://`, it has no password, so restrict it with `admission=`.
 
 In Docker, publish the port as UDP: `"127.0.0.1:5353:5353/udp"`.
+
+## Forward UDP through a chain
+
+To reach a UDP service from the far side of a chain, for example a DNS server inside a private
+network, end the chain with a SOCKS5 server that has `udp=true`:
+
+1. On the server:
+
+   ```sh
+   GHOST_AUTH=alice:... ghost-proxy -L 'socks5+tls://:1443?certFile=cert.pem&keyFile=key.pem&udp=true'
+   ```
+
+2. On your machine:
+
+   ```sh
+   ghost-proxy -L 'udp://127.0.0.1:5353/10.0.0.53:53' \
+     -F 'socks5+tls://alice:...@vps.example.com:1443?caFile=cert.pem'
+   dig @127.0.0.1 -p 5353 internal.example
+   ```
+
+Each client session opens one tunnel through the chain (gost's UDP over TCP: datagrams framed on
+the TCP stream), and the server sends the datagrams on from a UDP socket of its own. The server
+logs `… -> socks5+tls://0.0.0.0:1443 -> udp tunnel`. Only the server needs UDP: the tunnel is TCP
+all the way, over any transport, so it passes where only TCP does.
+
+- The chain's last hop must be `socks5` (any transport), or the process refuses to start
+  (`UDP goes through a -F chain only if its last hop is socks5:// (with udp=true on that server)`).
+  Earlier hops may be anything. Hop `bypass=` does not apply.
+- The server needs `udp=true`, or every session fails with `socks5 …: udp tunnel 0.0.0.0:0 failed
+  (code 2)` in the client's log.
+- The server can be gost (`socks5` with `udp=true`).
+- Every datagram rides on TCP, so one lost packet delays the ones after it. That suits DNS and
+  occasional requests better than games or calls. See
+  [UDP and BIND](../explanation/udp-and-bind.md#udp-through-a-chain).
 
 ## Relay UDP through SOCKS5
 
@@ -100,6 +134,9 @@ QUIC, games, VoIP):
    ```sh
    ghost-proxy -L 'socks5://:1080?udp=true'
    ```
+
+   With `-F`, the datagrams go through the chain instead of out of this host, as in the previous
+   recipe; the chain's last hop must be `socks5` with `udp=true`.
 
 2. Open the relay ports in the firewall. For every association, the proxy opens a UDP port with a
    random number, on the address the client's TCP connection arrived at. The client sends its
@@ -144,10 +181,49 @@ is the address the client said it would send from.
 - The listener's destination policy (`bypass=`, local addresses) applies to every datagram.
 - The association ends when the client closes its TCP connection.
 - Fragmented datagrams (`FRAG` ≠ 0) are dropped, and `limiter.*` does not apply to UDP.
-- `udp=true` cannot be combined with `-F`.
 
 Without `udp=true`, clients get reply `0x02` and the log says
-`socks5: UDP ASSOCIATE is not enabled (udp=true)`.
+`socks5: UDP is not enabled (udp=true)`.
+
+## Let SSH clients forward ports (an sshd listener)
+
+An `sshd://` listener is an SSH server that does nothing but port forwarding, as gost's `sshd`. SSH
+clients use it with `ssh -L`, `ssh -D`, `ssh -W` or `ProxyJump`, with no extra software: each
+forwarded connection is a proxy connection, with the listener's users, destination rules, limits
+and lockout.
+
+1. Make a host key once:
+
+   ```sh
+   ssh-keygen -t ed25519 -N '' -f /etc/ghost/ssh_host_ed25519_key
+   ```
+
+2. Start the listener. Users log in with passwords from `GHOST_AUTH`, `user:pass@` or `authFile=`,
+   or with keys from `authorizedKeys=`:
+
+   ```sh
+   GHOST_AUTH=alice:... ghost-proxy -L 'sshd://:2222?privateKeyFile=/etc/ghost/ssh_host_ed25519_key'
+   # or keys only:
+   ghost-proxy -L 'sshd://:2222?privateKeyFile=/etc/ghost/ssh_host_ed25519_key&authorizedKeys=/etc/ghost/authorized_keys'
+   ```
+
+3. From a client:
+
+   ```sh
+   ssh -N -p 2222 -L 5432:db.internal:5432 alice@proxy.example.com   # a fixed forward
+   ssh -N -p 2222 -D 1080 alice@proxy.example.com                     # a SOCKS proxy on port 1080
+   ssh -J alice@proxy.example.com:2222 me@10.0.0.5                     # a jump host
+   ```
+
+   Each forwarded connection logs `<client> alice -> sshd://0.0.0.0:2222 -> db.internal:5432`.
+
+- Shells, commands and remote forwarding (`ssh -R`) are refused, so use `-N` with `-L` and `-D`.
+- Destinations on the server itself (loopback, link-local) are refused unless `allowLocal=true`;
+  `bypass=` limits them further. A refused or unreachable destination shows in
+  OpenSSH as `open failed: connect failed`.
+- A client must log in within 30 s. Wrong passwords count toward the lockout of 5 per minute.
+- With `-F`, forwarded connections go through the chain, like those of any proxy listener.
+- `sshd://` takes no TLS or other transport: SSH encrypts by itself.
 
 ## Expose SSH behind NAT through a server (remote forwarding)
 

@@ -7,12 +7,12 @@ done, see the [how-to guides](../how-to/README.md). For the reasons behind the d
 
 | Page | Contents |
 |---|---|
-| [Command line](cli.md) | Flags, the `GHOST_AUTH` variable, exit codes, signals, streams |
+| [Command line](cli.md) | Flags, the `GHOST_AUTH` variable, exit codes, signals, streams, the `-C` config file |
 | [Node URL](node-url.md) | The grammar of `-L` and `-F` values, with examples |
 | [Parameters](parameters.md) | Every `?key=value` parameter: where it is valid, type, default, errors |
 | [Rules](rules.md) | The rule language of `bypass=` and `admission=`, and the destination policy |
-| [Schemes](schemes.md) | Listener and chain schemes, transports, and which parameters each takes |
-| [Protocols](protocols.md) | HTTP, SOCKS5, UDP ASSOCIATE, BIND, WebSocket and smux on the wire |
+| [Schemes](schemes.md) | Listener and chain schemes, transports, which parameters each takes, cargo features |
+| [Protocols](protocols.md) | HTTP, SOCKS5, UDP ASSOCIATE, the UDP tunnel, BIND, WebSocket, smux, HTTP/2, QUIC, KCP and SSH on the wire |
 | [Metrics](metrics.md) | The Prometheus endpoint, every metric family, PromQL examples |
 | [Logging](logging.md) | Every log line, with regular expressions to parse them |
 | [Limits](limits.md) | Built-in timeouts and limits, and what counts against them |
@@ -28,4 +28,5 @@ Conventions on these pages:
   means seconds.
 - `RULES`: a rule list as described in [Rules](rules.md).
 - A *proxy listener* is a listener with scheme `auto`, `http` or `socks5`, over any transport.
-  A *forward listener* is `tcp://`, `udp://` or `rtcp://`.
+  A *forward listener* is `tcp://`, `udp://` or `rtcp://`. An `sshd://` listener is neither: it
+  has users and a destination policy like a proxy listener, and speaks SSH.

@@ -34,12 +34,17 @@ The process prints `error: <message>` followed by the usage text and exits with 
 | `key.pem: no certificates found` | `certFile=` points at the key, or at a file without `BEGIN CERTIFICATE` | Swap the files / fix the path |
 | `chain node h:1: certFile= and keyFile= go together` | A client certificate without its key, or the other way round | Give both |
 | `auto mode cannot use TLS: use https://, socks5+tls:// or wss://` | `auto+tls://` | Pick one protocol for TLS, or use `wss://` (auto inside WebSocket) |
-| `tcp+ws://: WebSocket transports carry http, socks5 or auto only` | A transport on a forward listener | Forwards take no transport. Run the WebSocket on the proxy side |
-| `udp:// and udp=true relay directly and cannot be used with -F` | UDP with a chain | Run the UDP listener on the far side |
+| `tcp+ws://: transports carry http, socks5 or auto only` | A transport on a forward listener | Forwards take no transport. Run the transport on the proxy side |
+| `UDP goes through a -F chain only if its last hop is socks5:// (with udp=true on that server)` | UDP with a chain that does not end in SOCKS5 | End the chain with a `socks5…://` hop whose server has `udp=true` |
+| `a quic or kcp chain node must be in the first hop` | `quic` or `kcp` after another `-F` | Make it the first `-F` |
+| `sshd://0.0.0.0:2222 needs privateKeyFile= (its SSH host key)` | An `sshd://` listener without a host key | `ssh-keygen -t ed25519 -N '' -f host_key`, then `privateKeyFile=host_key` |
+| `sshd://bastion:22 needs user@ (with :password or privateKeyFile=)` | An `sshd` chain node without a user | `sshd://me@bastion:22?privateKeyFile=…` |
+| `-C cannot be combined with -L or -F` | A config file and flags together | Put the listeners and chains in the file |
+| `<file>: services[0]: "…" is not supported here` | A key in the config file that ghost-proxy does not know | See [Config file](../reference/cli.md#config-file) |
 | `rtcp:// needs a -F chain whose last hop is socks5:// (with bind=true on that server)` | `rtcp://` without a SOCKS5 last hop | Add `-F socks5…://` |
 | `tcp:// listener needs a /host:port target` | A forward without a target | `tcp://:2222/host:22` |
 | `unsupported chain scheme tcp` | A forward scheme in `-F` | Chain nodes are `http` or `socks5`, with any transport |
-| `unknown transport "quic" in "…" (use tls, ws, wss, mws or mwss)` | A transport ghost-proxy does not have | See [gost compatibility](../reference/gost-compatibility.md) |
+| `unknown transport "ssh" in "…" (use tls, ws, wss, mws, mwss, h2, h2c, quic or kcp)` | A transport ghost-proxy does not have (gost's `ssh` transport: use `sshd://` instead), or one left out of this build | See [gost compatibility](../reference/gost-compatibility.md) |
 | `invalid host:port in "…"` | Missing `:` before the port, or a trailing comma | `host:port`, `:port`, `[::1]:port` |
 | `port range 41140-43000 is larger than 1024 ports` | A range over 1024 ports | Split it into several `-L` |
 | `bypass: bad rule "bad_rule!"` | A rule that is not an address, network, name or file | See [Rules](../reference/rules.md) |
@@ -119,7 +124,13 @@ last error is logged. `ghost_chain_node_failures_total` shows which node failed.
 | `rtcp …: …: bind … failed (code 1)` | The server cannot open the port: in use, below 1024, or the `rtcp://` host is a name | Pick a free port, use an IP address in the `rtcp://` address |
 | `rtcp …: Connection refused (os error 61); retrying in …` | The server is down or restarting | Nothing: it reconnects, with waits up to 30 s |
 | The `rtcp://` port is open on the server but connections close at once; `rtcp://` side logs `<from>: rtcp -> 127.0.0.1:22: Connection refused …` | The target on the `rtcp://` side refuses | Check the target address on the `rtcp://` side |
-| SOCKS5 UDP ASSOCIATE refused with `0x02`; log: `socks5: UDP ASSOCIATE is not enabled (udp=true)` | The listener lacks `udp=true` | Add it |
+| SOCKS5 UDP ASSOCIATE refused with `0x02`; log: `socks5: UDP is not enabled (udp=true)` | The listener lacks `udp=true` | Add it |
+| `udp://` through a chain: `<client>: udp <target>: socks5 …: udp tunnel 0.0.0.0:0 failed (code 2)` | The chain's last hop lacks `udp=true` | Add it on that server |
+| `sshd …: unknown host key SHA256:…` | The SSH server's key is not in `known_hosts` and not in `hostKey=`, or it changed | Check the fingerprint on the server (`ssh-keygen -lf`), then add `hostKey=SHA256:…` |
+| `sshd …: authentication failed` | The SSH server refused the key and password | Check the user, `privateKeyFile=` and the server's `authorized_keys` |
+| `sshd …: <target>: AdministrativelyProhibited` | The SSH server does not allow TCP forwarding | `AllowTcpForwarding yes` in `sshd_config` |
+| `quic …: handshake timed out`, or `kcp` tunnels that time out | UDP to the server is blocked, or (KCP) `kcp.key` / `kcp.crypt` differ | Open the UDP port; use the same key and cipher on both sides |
+| `h2 …: tunnel refused: 400 Bad Request` | `path=` differs between the `h2` client and server | Use the same `path=`, or none, on both |
 | UDP ASSOCIATE succeeds but no datagrams come back | The relay port (random) is blocked by a firewall, or the container's port is not reachable | Allow inbound UDP on the ephemeral ports, `network_mode: host` |
 | A `tcp://` port accepts and closes at once | Every target refused (the log shows the last error, e.g. `Connection refused`), or `admission=` / `climiter` dropped it (no log line) | Check the targets and `ghost_listener_dropped_total` |
 

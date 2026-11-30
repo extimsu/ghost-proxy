@@ -26,7 +26,9 @@ read its memory, its environment and its files.
 
 Every proxy listener (`auto`, `http`, `socks5` and their TLS and WebSocket forms) requires a user
 name and password, and the program does not start without them. Passwords must be 12 to 255
-bytes. There is no "open proxy" mode, so an open proxy cannot happen by mistake.
+bytes. There is no "open proxy" mode, so an open proxy cannot happen by mistake. An `sshd://`
+listener follows the same rule, except that SSH public keys (`authorizedKeys=`) may replace the
+password.
 
 Credentials come from one of three places: `user:pass@` in the listener URL, `authFile=` (one
 `user password` per line), or the `GHOST_AUTH` environment variable for listeners that have
@@ -113,6 +115,14 @@ prove who it is. There is no "skip verification" option.
 A hop can also present a client certificate (`certFile=` and `keyFile=` on the `-F` node), for
 servers that require mutual TLS.
 
+`h2` and `quic` are TLS as well, with the same checks. An `sshd` hop checks the SSH server's host
+key against `known_hosts` or `hostKey=` before it logs in, for the same reason; skipping that
+takes an explicit `insecureSkipHostKeyVerify=true`. `kcp` is encrypted with AES under a key
+derived from `kcp.key=`, a secret both sides share. That protects the content, but it is not TLS:
+there is no certificate, no forward secrecy, and no authentication beyond knowing the key. With
+no `kcp.key`, the key is derived from an empty string, as in gost, and anyone can read the
+traffic.
+
 ### Running out of resources
 
 A proxy is an easy target for exhaustion: every connection costs memory, and a client that opens
@@ -153,8 +163,8 @@ metrics endpoint has no password and is not published by either.
 
 ### Traffic on plain listeners and hops
 
-On `http://`, `socks5://`, `ws://` and `mws://`, credentials cross the network essentially in
-clear text: HTTP Basic is Base64, and SOCKS5 sends the password as is. Anyone on the path can read
+On `http://`, `socks5://`, `ws://`, `mws://` and `h2c://`, and on `kcp://` without `kcp.key=`,
+credentials cross the network essentially in clear text: HTTP Basic is Base64, and SOCKS5 sends the password as is. Anyone on the path can read
 them, and everything else that is not itself encrypted. Use a TLS listener (`https://`,
 `socks5+tls://`, `wss://`, `mwss://`) for anything that crosses a network you do not control,
 including the hops of a chain. A `ws://` listener behind a reverse proxy that terminates TLS is

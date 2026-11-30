@@ -2,8 +2,9 @@
 
 Most proxy traffic is one TCP connection from a client to a destination. SOCKS5 has two more
 commands for what does not fit that shape: **UDP ASSOCIATE** relays datagrams, and **BIND** opens
-a port that someone else connects to. Ghost-Proxy implements both as a server, and builds two
-features on them: `udp://` port forwarding and `rtcp://` remote port forwarding. This page
+a port that someone else connects to. Ghost-Proxy implements both as a server, and builds three
+features on them: `udp://` port forwarding, UDP through a chain, and `rtcp://` remote port
+forwarding. This page
 explains how they work and why they have the limits they have. For recipes see the
 [forwarding how-to](../how-to/forwarding.md); for the wire formats see the
 [protocols reference](../reference/protocols.md).
@@ -38,7 +39,8 @@ whatever it receives is an amplifier for attacks on third parties. So the relay 
   TCP connection arrived at, with a random port, and that address is what the reply names.
   Datagrams to destinations leave from a second socket on the wildcard address (`0.0.0.0` or
   `::`), so a client that came in over `127.0.0.1` can still reach the internet. Replies arrive on
-  that second socket.
+  that second socket. With a chain, that second socket is on the chain's last hop instead (see
+  [below](#udp-through-a-chain)).
 - **Only the client may send.** Datagrams are accepted only from the client's IP address, the one
   that opened the TCP connection. If the client said which port it will send from (the address in
   the request), only that port; if it said `0.0.0.0:0`, as most do, the first datagram from the
@@ -56,14 +58,30 @@ whatever it receives is an amplifier for attacks on third parties. So the relay 
 The association counts as one connection in the metrics, and its bytes as received and sent.
 `limiter.*` does not apply to UDP.
 
-### Why not through a chain
+### UDP through a chain
 
-gost can carry UDP through a chain of TCP proxies by wrapping datagrams in the TCP stream
-("UDP over TCP"). Ghost-Proxy does not: `udp=true` and `udp://` cannot be combined with `-F`, and
-the program refuses to start if you try. UDP over TCP turns a lossy, unordered protocol into a
-reliable, ordered one, so one lost packet holds up everything behind it. For the traffic people
-usually send over UDP (games, calls, QUIC), that is worse than no proxy. It is also a fair
-amount of protocol to get right for little use. If you need it, use gost.
+A chain is a series of TCP tunnels, and a datagram cannot travel in a TCP tunnel as it is. gost
+solves this with an extension of SOCKS5 ("UDP over TCP"), and Ghost-Proxy speaks the same one, so
+either side can be gost:
+
+- The client side (a `udp://` listener, or a SOCKS5 listener with `udp=true`, run with `-F`)
+  opens a tunnel through the whole chain and sends the last hop a SOCKS5 request with command
+  `0xF3` instead of `CONNECT`.
+- The last hop, a SOCKS5 listener with `udp=true`, answers and from then on reads framed datagrams
+  from the stream: a two-byte length, a marker, the destination address, the payload. It sends
+  each one out of a UDP socket of its own, under its own destination rules, and frames the
+  replies back the same way.
+- One `udp://` session or one UDP association is one tunnel.
+
+That is why the last hop must be a SOCKS5 server with `udp=true`, and why the program refuses to
+start when the chain ends in anything else. Earlier hops only carry a TCP stream, so they can be
+any protocol and transport, and hop `bypass=` does not apply: the last hop must see the datagrams.
+
+The price is in the name. UDP over TCP turns a lossy, unordered protocol into a reliable, ordered
+one, so one lost packet holds up every datagram behind it until it is resent. DNS lookups and the
+occasional request do fine; games, calls and other real-time traffic suffer, and are better
+served by a SOCKS5 server they reach directly, or by running the `udp://` listener on the far
+side.
 
 ### Why it often fails behind NAT
 
@@ -78,7 +96,7 @@ UDP open on any port: run it with host networking, or on a machine with a public
 `-L udp://:5353/1.1.1.1:53` is simpler. It listens on one UDP port and forwards every datagram to
 the target. To send replies back to the right client, each client address gets a session of its
 own: a separate socket to the target, so the target's replies arrive on that socket and go back to
-that client.
+that client. With `-F`, the session is a UDP tunnel through the chain instead of a socket.
 
 A session ends when nothing has passed in either direction for `ttl` (60 seconds by default).
 DNS needs a few seconds; a game or a VPN over UDP needs the default or more. Sessions count as
@@ -163,6 +181,6 @@ Stopping the client closes it within ten seconds.
 ## Further reading
 
 - [Tutorial: publish a local web server through a remote proxy](../tutorials/remote-forwarding.md)
-- [Forwarding how-to](../how-to/forwarding.md): UDP through SOCKS5, DNS forwarding, SSH to a
-  machine behind NAT.
+- [Forwarding how-to](../how-to/forwarding.md): UDP through SOCKS5 and through a chain, DNS
+  forwarding, SSH to a machine behind NAT.
 - [Security model](security-model.md#forwards-and-bind-ports)

@@ -13,6 +13,8 @@ pub enum Upstream {
     Tcp(Stream),
     /// SOCKS5 UDP ASSOCIATE: datagrams are relayed for as long as the client stays connected.
     Udp(UdpRelay),
+    /// gost's UDP over TCP: datagrams framed on the client's stream.
+    UdpTun(UdpSend, UdpRecv),
     /// SOCKS5 BIND: the first reply is sent; waits for a connection to the bound port.
     Bind(BindWaiter),
 }
@@ -60,56 +62,72 @@ pub async fn serve(listener: TcpListener, node: Arc<Node>, chain: Arc<Vec<Hop>>)
             // Health checks (kubelet, load balancers) connect and close without a byte. Every
             // proxy protocol has the client speak first, so that is no error; tcp:// may carry a
             // protocol where the server speaks first, and is left alone.
-            if node.scheme != "tcp" {
-                if let Ok(Ok(0)) = tokio::time::timeout_at(deadline, client.peek(&mut [0])).await {
-                    return;
-                }
+            // (in SSH the server may speak first, so sshd is left alone too)
+            if node.scheme != "tcp"
+                && node.scheme != "sshd"
+                && let Ok(Ok(0)) = tokio::time::timeout_at(deadline, client.peek(&mut [0])).await
+            {
+                return;
             }
             let conn = match tokio::time::timeout_at(deadline, transport_accept(client, &node)).await {
                 Ok(Ok(c)) => c,
                 Ok(Err(e)) => return failed(&node, peer, e),
                 Err(_) => return failed(&node, peer, err("handshake timed out")),
             };
-            if node.transport != Transport::Mws {
-                return session(conn, peer, link, &node, &chain, slot, deadline).await;
-            }
-            // mws: every stream is a proxy connection of its own
-            drop(slot);
-            let mux = crate::mux::Session::new(conn, false);
-            while let Some(stream) = mux.accept().await {
-                // the lockout applies per stream too: one session must not keep guessing
-                if banned(peer.ip()) {
-                    Stats::add(&node.stats.dropped, 1);
-                    continue;
+            // mws, h2: every stream is a proxy connection of its own
+            let stream = |s: Stream| serve_stream(s, peer, link, &node, &chain);
+            match node.transport {
+                Transport::Mws => {
+                    drop(slot);
+                    let mux = crate::mux::Session::new(conn, false);
+                    while let Some(s) = mux.accept().await {
+                        stream(Box::new(s));
+                    }
                 }
-                let (Ok(permit), Some(slot)) = (CONNS.try_acquire(), HandshakeSlot::take(peer.ip())) else {
-                    Stats::add(&node.stats.dropped, 1);
-                    continue; // dropping the stream closes it
-                };
-                let (node, chain) = (node.clone(), chain.clone());
-                tokio::spawn(async move {
-                    let _permit = permit;
-                    let deadline = tokio::time::Instant::now() + HANDSHAKE_TIMEOUT;
-                    session(Box::new(stream), peer, link, &node, &chain, slot, deadline).await
-                });
+                Transport::H2 => {
+                    drop(slot);
+                    let mut streams = crate::http2::accept(conn, &node);
+                    while let Some(s) = streams.recv().await {
+                        stream(Box::new(s));
+                    }
+                }
+                _ if node.scheme == "sshd" => crate::ssh::serve(conn, peer, &node, &chain, slot).await,
+                _ => session(conn, peer, link, &node, &chain, slot, deadline).await,
             }
         });
     }
 }
 
-/// TLS and WebSocket, as the listener's scheme says.
+/// One stream of a multiplexed connection (mws, h2, quic) as a proxy connection of its own.
+pub fn serve_stream(stream: Stream, peer: SocketAddr, link: (IpAddr, IpAddr), node: &Arc<Node>, chain: &Arc<Vec<Hop>>) {
+    // the lockout applies per stream too: one session must not keep guessing
+    if banned(peer.ip()) {
+        return Stats::add(&node.stats.dropped, 1);
+    }
+    let (Ok(permit), Some(slot)) = (CONNS.try_acquire(), HandshakeSlot::take(peer.ip())) else {
+        return Stats::add(&node.stats.dropped, 1); // dropping the stream closes it
+    };
+    let (node, chain) = (node.clone(), chain.clone());
+    tokio::spawn(async move {
+        let _permit = permit;
+        let deadline = tokio::time::Instant::now() + HANDSHAKE_TIMEOUT;
+        session(stream, peer, link, &node, &chain, slot, deadline).await
+    });
+}
+
+/// TLS and WebSocket, as the listener's scheme says (HTTP/2 runs on what this returns).
 async fn transport_accept(c: TcpStream, node: &Node) -> io::Result<Stream> {
     let s: Stream = match &node.server_tls {
         Some(cfg) => tls::accept(cfg, c).await?,
         None => Box::new(c),
     };
     match node.transport {
-        Transport::Tcp => Ok(s),
-        _ => ws::accept(s, &node.ws_path).await,
+        Transport::Ws | Transport::Mws => ws::accept(s, &node.ws_path).await,
+        _ => Ok(s),
     }
 }
 
-fn failed(node: &Node, peer: SocketAddr, e: io::Error) {
+pub fn failed(node: &Node, peer: SocketAddr, e: io::Error) {
     Stats::add(&node.stats.errors, 1);
     if e.kind() == io::ErrorKind::PermissionDenied {
         Stats::add(&node.stats.auth_fails, 1);
@@ -138,6 +156,11 @@ async fn session(
         Ok(Err(e)) => return failed(node, peer, e),
         Err(_) => return failed(node, peer, err("handshake timed out")),
     };
+    run(s, peer, node).await
+}
+
+/// A handshaken proxy connection: logged, counted and relayed until either side closes.
+pub async fn run(s: Session, peer: SocketAddr, node: &Node) {
     let user = s.user.as_deref().map(|u| format!(" {u}")).unwrap_or_default();
     log!("{peer}{user} -> {}://{} -> {}", node.name(), node.addr, s.target);
     let mut client = s.client;
@@ -147,6 +170,11 @@ async fn session(
             Stats::add(&node.stats.conns, 1);
             let _active = Active::new(&node.stats);
             return udp_relay(client, r, node).await;
+        }
+        Upstream::UdpTun(out, back) => {
+            Stats::add(&node.stats.conns, 1);
+            let _active = Active::new(&node.stats);
+            return udp_tun_serve(client, (out, back), node).await;
         }
         Upstream::Bind(w) => match w.wait(&mut client).await {
             Ok((u, from)) => {
@@ -418,8 +446,8 @@ pub async fn socks5_serve(mut c: Stream, node: &Node, chain: &[Hop], link: (IpAd
     let upstream = match req[1] {
         CONNECT => None,
         BIND if !node.bind => return refuse(&mut c, 2, "socks5: BIND is not enabled (bind=true)".into()).await,
-        UDP_ASSOCIATE if !node.udp => {
-            return refuse(&mut c, 2, "socks5: UDP ASSOCIATE is not enabled (udp=true)".into()).await;
+        UDP_ASSOCIATE | UDP_TUN if !node.udp => {
+            return refuse(&mut c, 2, "socks5: UDP is not enabled (udp=true)".into()).await;
         }
         BIND => {
             let w = match BindWaiter::open(&target, user.as_deref().unwrap_or("")) {
@@ -430,17 +458,33 @@ pub async fn socks5_serve(mut c: Stream, node: &Node, chain: &[Hop], link: (IpAd
             Some(Upstream::Bind(w))
         }
         UDP_ASSOCIATE => {
-            let r = match UdpRelay::open(link, &target).await {
+            let r = match UdpRelay::open(link, &target, chain).await {
                 Ok(r) => r,
                 Err(e) => return refuse(&mut c, 1, format!("socks5: udp: {e}")).await,
             };
             send(&mut c, &bound(r.sock.local_addr()?)?).await?;
             Some(Upstream::Udp(r))
         }
+        // gost's BIND mode of the tunnel (a port of the client's choosing) is not supported
+        UDP_TUN if split_host_port(&target).is_some_and(|(_, p)| p != 0) => {
+            return refuse(&mut c, 7, "socks5: UDP tunnel with a bind port is not supported".into()).await;
+        }
+        UDP_TUN => {
+            let (out, back) = match udp_out(chain, link.0.is_ipv6()).await {
+                Ok(o) => o,
+                Err(e) => return refuse(&mut c, 1, format!("socks5: udp: {e}")).await,
+            };
+            send(&mut c, &reply(0)).await?;
+            Some(Upstream::UdpTun(out, back))
+        }
         cmd => return refuse(&mut c, 7, format!("socks5: unsupported command {cmd}")).await,
     };
     if let Some(upstream) = upstream {
-        let target = format!("{} {target}", if req[1] == BIND { "bind" } else { "udp" });
+        let target = match req[1] {
+            BIND => format!("bind {target}"),
+            UDP_TUN => "udp tunnel".into(),
+            _ => format!("udp {target}"),
+        };
         return Ok(Session {
             client: c,
             upstream,
@@ -539,113 +583,6 @@ impl Drop for BindWaiter {
                 close();
             })),
             Err(_) => close(),
-        }
-    }
-}
-
-// ---------- SOCKS5 UDP ASSOCIATE ----------
-
-pub struct UdpRelay {
-    pub sock: UdpSocket, // the client's side, on the address the client reached us on
-    up: UdpSocket,       // destinations' side: a loopback client must still reach the internet
-    client_ip: IpAddr,
-    client: Option<SocketAddr>, // fixed by the request, or by the first datagram
-}
-
-impl UdpRelay {
-    /// `hint` is the address the client said it will send from (often 0.0.0.0:0).
-    pub async fn open((local, peer): (IpAddr, IpAddr), hint: &str) -> io::Result<UdpRelay> {
-        let sock = UdpSocket::bind((local, 0)).await?;
-        let any: IpAddr = match local {
-            IpAddr::V4(_) => Ipv4Addr::UNSPECIFIED.into(),
-            IpAddr::V6(_) => Ipv6Addr::UNSPECIFIED.into(),
-        };
-        let up = UdpSocket::bind((any, 0)).await?;
-        let port = split_host_port(hint).map_or(0, |(_, p)| p);
-        Ok(UdpRelay {
-            sock,
-            up,
-            client_ip: peer,
-            client: (port != 0).then_some(SocketAddr::new(peer, port)),
-        })
-    }
-}
-
-/// Relay datagrams between the client and any destination the listener's policy allows, until
-/// the client's TCP connection closes. Replies come only from addresses the client sent to.
-/// ponytail: no limiter.* on UDP, and the peer set is cleared when it gets large.
-pub async fn udp_relay(mut ctrl: Stream, mut r: UdpRelay, node: &Node) {
-    let mut peers: std::collections::HashSet<SocketAddr> = Default::default();
-    let mut names: HashMap<String, SocketAddr> = HashMap::new();
-    let (mut buf, mut reply) = (vec![0u8; 65536], vec![0u8; 65536]);
-    let mut b = [0u8; 64];
-    loop {
-        let (n, from, from_client) = tokio::select! {
-            res = ctrl.read(&mut b) => match res {
-                Ok(0) | Err(_) => return,
-                Ok(_) => continue, // nothing is expected on the control connection
-            },
-            res = r.sock.recv_from(&mut buf) => match res {
-                Ok((n, from)) => (n, from, true),
-                Err(_) => continue,
-            },
-            res = r.up.recv_from(&mut reply) => match res {
-                Ok((n, from)) => (n, from, false),
-                Err(_) => continue, // e.g. ICMP port unreachable for an earlier datagram
-            },
-        };
-        let is_client = match r.client {
-            Some(c) => from == c,
-            None => from.ip() == r.client_ip,
-        };
-        if from_client && is_client {
-            r.client = Some(from);
-            // RSV RSV FRAG ATYP DST.ADDR DST.PORT DATA; fragments are not supported
-            if n < 4 || buf[2] != 0 {
-                continue;
-            }
-            let mut rest = &buf[4..n];
-            let Ok(target) = read_addr(&mut rest, buf[3]).await else {
-                continue;
-            };
-            let data = &buf[n - rest.len()..n];
-            let to = match names.get(&target) {
-                Some(&a) => a,
-                None => match resolve_allowed(&target, &node.policy).await {
-                    Ok(a) => {
-                        let Some(&a) = a.iter().find(|a| a.is_ipv4() == r.client_ip.is_ipv4()).or(a.first()) else {
-                            continue;
-                        };
-                        if names.len() >= 1024 {
-                            names.clear();
-                        }
-                        names.insert(target, a);
-                        a
-                    }
-                    Err(e) => {
-                        if is_denied(&e) {
-                            Stats::add(&node.stats.denied, 1);
-                        }
-                        continue;
-                    }
-                },
-            };
-            if r.up.send_to(data, to).await.is_ok() {
-                Stats::add(&node.stats.bytes_in, data.len() as u64);
-                if peers.len() >= 4096 {
-                    peers.clear();
-                }
-                peers.insert(to);
-            }
-        } else if !from_client && peers.contains(&from) {
-            if let Some(c) = r.client {
-                let mut out = vec![0, 0, 0];
-                let _ = encode_addr(&mut out, &from.to_string());
-                out.extend(&reply[..n]);
-                if r.sock.send_to(&out, c).await.is_ok() {
-                    Stats::add(&node.stats.bytes_out, n as u64);
-                }
-            }
         }
     }
 }

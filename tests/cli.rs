@@ -112,7 +112,13 @@ fn argument_errors() {
     fails_with(&["-L"], None, "-L needs a value");
     fails_with(&["-L", ":1", "-F"], Some(AUTH), "-F needs a value");
     fails_with(&["-L", "http://nohost"], None, "invalid host:port");
-    fails_with(&["-L", "quic://:1"], Some(AUTH), "unsupported listener scheme quic");
+    fails_with(&["-L", "relay://:1"], Some(AUTH), "unsupported listener scheme relay");
+    #[cfg(feature = "quic")]
+    fails_with(
+        &["-L", "quic://:1"],
+        Some(AUTH),
+        "quic://0.0.0.0:1 needs certFile= and keyFile=",
+    );
     fails_with(
         &["-L", ":1", "-F", "tcp://h:1"],
         Some(AUTH),
@@ -256,13 +262,41 @@ fn parameters_are_checked_where_they_are_used() {
     fails_with(&["-L", ":1", "-metrics"], Some(AUTH), "-metrics needs a value");
     for (args, msg) in [
         (
-            &["-L", "udp://:1/h:1", "-F", "socks5://h:1"][..],
-            "cannot be used with -F",
+            &["-L", "udp://:1/h:1", "-F", "http://h:1"][..],
+            "only if its last hop is socks5://",
         ),
         (
-            &["-L", "socks5://:1?udp=true", "-F", "socks5://h:1"],
-            "cannot be used with -F",
+            &["-L", "socks5://:1?udp=true", "-F", "socks5://h:1", "-F", "h:2"],
+            "only if its last hop is socks5://",
         ),
+        #[cfg(feature = "quic")]
+        (
+            &["-L", ":1", "-F", "h:1", "-F", "quic://h:2"],
+            "a quic or kcp chain node must be in the first hop",
+        ),
+        #[cfg(feature = "kcp")]
+        (
+            &["-L", ":1", "-F", "h:1", "-F", "socks5+kcp://h:2"],
+            "a quic or kcp chain node must be in the first hop",
+        ),
+        #[cfg(feature = "kcp")]
+        (&["-L", "socks5+kcp://u:password-123@:1?kcp.mode=slow"], "kcp.mode"),
+        #[cfg(feature = "kcp")]
+        (&["-L", "u:password-123@:1?kcp.key=x"], "kcp.key"),
+        #[cfg(feature = "ssh")]
+        (&["-L", "sshd://u:password-123@:1"], "needs privateKeyFile="),
+        #[cfg(feature = "ssh")]
+        (
+            &["-L", ":1", "-F", "sshd://h:22?insecureSkipHostKeyVerify=true"],
+            "needs user@",
+        ),
+        #[cfg(feature = "ssh")]
+        (
+            &["-L", ":1", "-F", "sshd://u@h:22?privateKeyFile=/nonexistent"],
+            "privateKeyFile /nonexistent",
+        ),
+        (&["-L", "sshd+tls://u:password-123@:1"], "sshd:// runs on TCP"),
+        (&["-L", ":1", "-F", "sshd://u@h:22?authorizedKeys=x"], "authorizedKeys"),
         (
             &["-L", "rtcp://:1/h:1"],
             "rtcp:// needs a -F chain whose last hop is socks5://",
@@ -288,17 +322,14 @@ fn parameters_are_checked_where_they_are_used() {
         (&["-L", "tcp://:1/h"], "tcp:// listener needs a /host:port target"),
         (&["-L", "tcp://:1-2000/h:1"], "larger than 1024"),
         (&["-L", ":1", "-F", "socks5://h:1-2"], "chain nodes take no port range"),
-        (
-            &["-L", "tcp+ws://:1/h:1"],
-            "WebSocket transports carry http, socks5 or auto only",
-        ),
+        (&["-L", "tcp+ws://:1/h:1"], "transports carry http, socks5 or auto only"),
         (&["-L", "ws://:1?host=x"], "host= is not valid on ws:// listeners"),
         (&["-L", "http://:1?path=/x"], "path= is not valid on http:// listeners"),
         (
             &["-L", ":1", "-F", "socks5://h:1?path=/x"],
             "path= is not valid on chain nodes",
         ),
-        (&["-L", "socks5+quic://:1"], "unknown transport \"quic\""),
+        (&["-L", "socks5+obfs4://:1"], "unknown transport \"obfs4\""),
         (&["-L", "tls://:1"], "unsupported listener scheme tls"),
     ] {
         fails_with(args, Some(AUTH), msg);

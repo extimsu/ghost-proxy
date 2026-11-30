@@ -6,6 +6,7 @@ explained in [Failover](../explanation/failover.md); every parameter is listed i
 
 - [Link two proxies over an encrypted hop](#link-two-proxies-over-an-encrypted-hop)
 - [Chain through several proxies](#chain-through-several-proxies)
+- [Go through an SSH server](#go-through-an-ssh-server)
 - [Fail over between servers](#fail-over-between-servers)
 - [Spread load over several servers](#spread-load-over-several-servers)
 - [Tune how quickly a failing server is taken out](#tune-how-quickly-a-failing-server-is-taken-out)
@@ -56,8 +57,9 @@ ghost-proxy -L :8080 \
 
 Traffic flows client → ghost-proxy → `10.0.0.2` → `10.0.0.3` → destination. Only the **last**
 proxy connects to the destination and resolves its name, and only the **first** one must be
-reachable from ghost-proxy. Every hop can use any scheme and transport: `http`, `socks5`, `+tls`,
-`+ws`, `+wss`, `+mws`, `+mwss`. A `-F` node without a scheme speaks HTTP.
+reachable from ghost-proxy. Every hop can use any scheme and transport: `http`, `socks5`, `sshd`,
+`+tls`, `+ws`, `+wss`, `+mws`, `+mwss`, `+h2`, `+h2c`, and `+quic` or `+kcp` in the first hop. A
+`-F` node without a scheme speaks HTTP.
 
 Check the chain with one request:
 
@@ -73,6 +75,47 @@ A broken hop shows in the log as an error naming the hop that reported it, for e
 `10.0.0.3`. The codes are SOCKS5 reply codes ([Protocols](../reference/protocols.md)). `code 2`
 means the hop's own destination policy refused it. If the next hop runs on that hop's own
 loopback, add `allowLocal=true` to that hop's listener.
+
+## Go through an SSH server
+
+Any SSH server that allows TCP forwarding can be a hop, with no proxy installed on it: OpenSSH
+(`AllowTcpForwarding yes`, its default), gost's `sshd`, or a ghost-proxy `sshd://` listener. Each
+tunnel is an SSH `direct-tcpip` channel, the same thing `ssh -W` uses.
+
+1. Get the server's host key fingerprint, from a machine you trust or from the server itself:
+
+   ```sh
+   ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub    # on the server
+   # 256 SHA256:uNiVztksCsDhcc0u9e8BujQXVUpKZIDTMczCvj3tD2s root@bastion (ED25519)
+   ```
+
+   If you have logged in with `ssh` before, the key is in `~/.ssh/known_hosts` already, and this
+   step and `hostKey=` can be skipped.
+
+2. Run a local proxy with the server as its hop, logging in with your key:
+
+   ```sh
+   GHOST_AUTH=me:local-password ghost-proxy -L 127.0.0.1:8080 \
+     -F 'sshd://me@bastion.example.com:22?privateKeyFile=~/.ssh/id_ed25519&hostKey=SHA256:uNiVztksCsDhcc0u9e8BujQXVUpKZIDTMczCvj3tD2s'
+   ```
+
+   For an encrypted key, add `passphrase=…`. For a password login, put it in the URL:
+   `sshd://me:password@bastion.example.com:22`.
+
+3. Check it: `curl -x "http://$GHOST_AUTH@127.0.0.1:8080" https://example.com`.
+
+All tunnels share one SSH connection, which is opened again when it breaks. Failover works as for
+any hop: `sshd://me@a:22,b:22?strategy=fifo` (both with the same login and key check).
+
+- A host key that does not match is logged as
+  `sshd bastion.example.com:22: unknown host key SHA256:… (set hostKey=, hostKeyFile= or insecureSkipHostKeyVerify=true)`,
+  and no tunnel is opened. Compare the fingerprint before you trust it.
+- `sshd bastion.example.com:22: authentication failed`: the server refused the key and the
+  password. Check the user name and that the public key is in the server's `authorized_keys`.
+- `sshd bastion.example.com:22: example.com:443: AdministrativelyProhibited`: the server does not
+  allow TCP forwarding for this user. `ConnectFailed`: it could not reach the destination.
+- Destinations are resolved by the SSH server. An `sshd` hop may be anywhere in the chain; after
+  another hop, it logs in once per tunnel.
 
 ## Fail over between servers
 

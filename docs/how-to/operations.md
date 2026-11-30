@@ -11,6 +11,7 @@ Recipes for installing, running, monitoring and upgrading. For Kubernetes, see
 - [Monitor with Prometheus](#monitor-with-prometheus)
 - [Build a Grafana dashboard](#build-a-grafana-dashboard)
 - [Read and search the logs](#read-and-search-the-logs)
+- [Keep the configuration in a file](#keep-the-configuration-in-a-file)
 - [Restart and change the configuration](#restart-and-change-the-configuration)
 - [Put a load balancer or health check in front](#put-a-load-balancer-or-health-check-in-front)
 - [Upgrade from 0.1.0](#upgrade-from-010)
@@ -288,10 +289,62 @@ For fail2ban, the failed-login pattern is
 `^<ADDR>:\d+: (http: proxy|socks5:) authentication failed$` (use `<HOST>` on older fail2ban). It
 only helps when ghost-proxy sees real client addresses: not behind a reverse proxy.
 
+## Keep the configuration in a file
+
+Instead of `-L` and `-F` flags, `-C` reads a gost v3 config file in YAML (or JSON). It is the way
+to run several services with different chains in one process, and it reads existing gost files
+that use only what ghost-proxy supports.
+
+1. Write the file, for example `/etc/ghost/ghost.yaml`:
+
+   ```yaml
+   services:
+     - name: local-proxy
+       addr: "127.0.0.1:8080"
+       handler:
+         type: auto
+         auth: {username: me, password: a-long-local-password}
+         chain: via-vps
+     - name: dns
+       addr: "127.0.0.1:5353"
+       handler: {type: udp, chain: via-vps}
+       listener: {type: udp}
+       forwarder:
+         nodes:
+           - {name: resolver, addr: "10.0.0.53:53"}
+   chains:
+     - name: via-vps
+       hops:
+         - name: vps
+           nodes:
+             - name: vps
+               addr: vps.example.com:443
+               connector:
+                 type: socks5
+                 auth: {username: alice, password: correct-horse-battery}
+               dialer:
+                 type: wss
+                 metadata: {path: /api/stream}
+   metrics:
+     addr: 127.0.0.1:9100
+   ```
+
+2. Run it: `ghost-proxy -C /etc/ghost/ghost.yaml`. `-C` cannot be combined with `-L` or `-F`;
+   `-metrics` on the command line takes the place of the file's `metrics.addr`.
+
+3. Keep the file readable only by the service user (`chmod 600`): it holds passwords. To keep a
+   password out of it, point an `auther` at a user file (`file: {path: /etc/ghost/users}`).
+
+Every service and node becomes the node URL it stands for and is checked like one, so mistakes
+stop the program at startup with the place in the file:
+`error: /etc/ghost/ghost.yaml: services[1].handler: "chian" is not supported here`. Every key that
+is accepted, and what it becomes, is listed in [Command line](../reference/cli.md#config-file).
+In the metrics, the chain series carry the chain's name: `chain="via-vps"`.
+
 ## Restart and change the configuration
 
-There is no configuration file and no reload. To change anything, including users, rule files
-and certificates, restart the process:
+There is no reload. To change anything, including the config file, users, rule files and
+certificates, restart the process:
 
 ```sh
 sudo systemctl restart ghost-proxy
@@ -303,7 +356,8 @@ On `SIGTERM` or Ctrl-C, ghost-proxy exits at once and closes open tunnels. Clien
 connection drop and reconnect:
 
 - `rtcp://` clients retry by themselves after 1 s, doubling up to 30 s.
-- `mws`/`mwss` chain sessions are reopened by the next connection.
+- `mws`/`mwss`, `h2`, `quic`, `kcp` and `sshd` chain connections are reopened by the next
+  connection.
 - Clients with two servers in one hop (`strategy=fifo`) move to the other server while one
   restarts.
 
@@ -341,7 +395,7 @@ lockout and limits apply to the balancer
 
 ## Build from source
 
-You need Rust 1.85 or newer (`rustup`, stable):
+You need Rust 1.89 or newer (`rustup`, stable):
 
 ```sh
 git clone https://github.com/extimsu/ghost-proxy && cd ghost-proxy
@@ -352,8 +406,12 @@ GHOST_AUTH="alice:$(openssl rand -hex 16)" ./target/release/ghost-proxy -L :8080
 
 Or install straight from the repository: `cargo install --locked --git https://github.com/extimsu/ghost-proxy`.
 
-`cargo build --release --no-default-features` builds a smaller binary without TLS. TLS listeners
-and hops (`https`, `+tls`, `wss`, `mwss`) then refuse to start with
-`this binary was built without TLS support (cargo feature "tls")`. To build the Docker image from a
+The default build has every feature: `tls`, `h2`, `quic`, `kcp`, `ssh` and `yaml` (config files);
+a static Linux binary is about 6 MB. `cargo build --release --no-default-features` builds a much
+smaller one (about 1.2 MB) with HTTP, SOCKS5, the forwards and the plain WebSocket transports only.
+Add back what you need, for example `--no-default-features --features tls,h2`. Nodes that need a
+missing feature refuse to start, for example with
+`this binary was built without TLS support (cargo feature "tls")`; see
+[Cargo features](../reference/schemes.md#cargo-features). To build the Docker image from a
 checkout: `docker build -t ghost-proxy .`, or with
 `--build-arg CARGO_FLAGS=--no-default-features`.

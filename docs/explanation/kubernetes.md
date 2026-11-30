@@ -1,9 +1,10 @@
 # Running in Kubernetes: networking, client IPs, scaling
 
-ghost-proxy was written as a single process on a single host. It has no configuration file, no shared
-state and no control API. This page explains how that design maps onto Kubernetes, where the chart
-deliberately stops, and which behaviours change once there are Services, ingress controllers and
-replicas between a client and the process. For the steps, see
+ghost-proxy was written as a single process on a single host. It has no shared state and no
+control API, and the chart configures it on the command line rather than with a config file. This
+page explains how that design maps onto Kubernetes, where the chart deliberately stops, and which
+behaviours change once there are Services, ingress controllers and replicas between a client and
+the process. For the steps, see
 [How to run ghost-proxy on Kubernetes](../how-to/kubernetes.md).
 
 ## A command line, not a config file

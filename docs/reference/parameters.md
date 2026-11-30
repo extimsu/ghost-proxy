@@ -15,28 +15,33 @@ Rules for every parameter:
 
 ## Where each parameter is valid
 
-| Parameter | Proxy listeners (`auto`, `http`, `socks5`) | `tcp://` | `udp://` | `rtcp://` | Chain nodes (`-F`) |
-|---|---|---|---|---|---|
-| [`certFile`, `keyFile`](#certfile-keyfile) | required with TLS | — | — | — | optional with TLS |
-| [`caFile`](#cafile) | with TLS | — | — | — | with TLS |
-| [`authFile`](#authfile) | yes | — | — | — | — |
-| [`bypass`](#bypass) | yes: destination policy | — | — | — | yes: split routing |
-| [`allowLocal`](#allowlocal) | yes | — | — | — | — |
-| [`admission`](#admission) | yes | yes | yes | — | — |
-| [`limiter.in`, `limiter.out`](#limiterin-limiterout) | yes | yes | — | — | — |
-| [`limiter.conn.in`, `limiter.conn.out`](#limiterconnin-limiterconnout) | yes | yes | — | — | — |
-| [`climiter`](#climiter) | yes | yes | — | — | — |
-| [`udp`](#udp) | `auto`, `socks5` | — | — | — | — |
-| [`bind`](#bind) | `auto`, `socks5` | — | — | — | — |
-| [`path`](#path) | with a WebSocket transport | — | — | — | with a WebSocket transport |
-| [`host`](#host) | — | — | — | — | with a WebSocket transport |
-| [`ttl`](#ttl) | — | — | yes | — | — |
-| [`strategy`](#strategy) | — | yes | yes | — | yes |
-| [`maxFails`](#maxfails) | — | yes | yes | — | yes |
-| [`failTimeout`](#failtimeout) | — | yes | yes | — | yes |
+| Parameter | Proxy listeners (`auto`, `http`, `socks5`) | `sshd://` | `tcp://` | `udp://` | `rtcp://` | Chain nodes (`-F`) |
+|---|---|---|---|---|---|---|
+| [`certFile`, `keyFile`](#certfile-keyfile) | required with TLS | — | — | — | — | optional with TLS |
+| [`caFile`](#cafile) | with TLS | — | — | — | — | with TLS |
+| [`authFile`](#authfile) | yes | yes | — | — | — | — |
+| [`bypass`](#bypass) | yes: destination policy | yes: destination policy | — | — | — | yes: split routing |
+| [`allowLocal`](#allowlocal) | yes | yes | — | — | — | — |
+| [`admission`](#admission) | yes | yes | yes | yes | — | — |
+| [`limiter.in`, `limiter.out`](#limiterin-limiterout) | yes | yes | yes | — | — | — |
+| [`limiter.conn.in`, `limiter.conn.out`](#limiterconnin-limiterconnout) | yes | yes | yes | — | — | — |
+| [`climiter`](#climiter) | yes | yes | yes | — | — | — |
+| [`udp`](#udp) | `auto`, `socks5` | — | — | — | — | — |
+| [`bind`](#bind) | `auto`, `socks5` | — | — | — | — | — |
+| [`path`](#path) | with a WebSocket or HTTP/2 transport | — | — | — | — | with a WebSocket or HTTP/2 transport |
+| [`host`](#host) | — | — | — | — | — | with a WebSocket or HTTP/2 transport |
+| [`kcp.*`](#kcp) | with `kcp` | — | — | — | — | with `kcp` |
+| [`privateKeyFile`, `passphrase`](#privatekeyfile-passphrase) | — | `privateKeyFile` required | — | — | — | `sshd` |
+| [`authorizedKeys`](#authorizedkeys) | — | yes | — | — | — | — |
+| [`hostKey`, `hostKeyFile`, `insecureSkipHostKeyVerify`](#hostkey-hostkeyfile-insecureskiphostkeyverify) | — | — | — | — | — | `sshd` |
+| [`ttl`](#ttl) | — | — | — | yes | — | — |
+| [`strategy`](#strategy) | — | — | yes | yes | — | yes |
+| [`maxFails`](#maxfails) | — | — | yes | yes | — | yes |
+| [`failTimeout`](#failtimeout) | — | — | yes | yes | — | yes |
 
-"With TLS" means a scheme with TLS: `https`, `http+tls`, `socks5+tls`, `wss`, `mwss`, or a base
-scheme with `+wss` / `+mwss`. "With a WebSocket transport" means `ws`, `wss`, `mws` or `mwss`.
+"With TLS" means a scheme with TLS: `https`, `http+tls`, `socks5+tls`, `wss`, `mwss`, `h2`, `quic`,
+or a base scheme with `+wss`, `+mwss`, `+h2` or `+quic`. "With a WebSocket or HTTP/2 transport"
+means `ws`, `wss`, `mws`, `mwss`, `h2` or `h2c`.
 
 ## Value types
 
@@ -61,7 +66,8 @@ scheme with `+wss` / `+mwss`. "With a WebSocket transport" means `ws`, `wss`, `m
 | Example | `https://:8443?certFile=/tls/fullchain.pem&keyFile=/tls/key.pem` |
 
 On a **listener**: the server certificate chain, leaf first, then intermediates; and its private key
-in PKCS#8, PKCS#1 (RSA) or SEC1 (EC) PEM. Listeners speak TLS 1.3 only.
+in PKCS#8, PKCS#1 (RSA) or SEC1 (EC) PEM. Listeners speak TLS 1.3 only. A `quic` listener needs
+them too: QUIC always runs TLS 1.3.
 
 On a **chain node**: a client certificate to present to the hop, for a hop that requires mutual TLS
 (`caFile=` on that hop's listener).
@@ -106,7 +112,7 @@ skip verification.
 | | |
 |---|---|
 | Type | `FILE` |
-| Valid on | proxy listeners |
+| Valid on | proxy listeners, `sshd://` listeners |
 | Default | none |
 | Example | `http://:8080?authFile=/etc/ghost/users` |
 
@@ -143,7 +149,7 @@ Errors:
 | | |
 |---|---|
 | Type | `RULES` |
-| Valid on | proxy listeners; chain nodes |
+| Valid on | proxy listeners, `sshd://` listeners; chain nodes |
 | Default | none |
 | Example | listener: `:8080?bypass=private,*.internal`; chain node: `socks5://vps:1080?bypass=~*.example.com` |
 
@@ -151,21 +157,22 @@ On a **listener**: destinations clients may not reach. With a leading `~`, the o
 they may reach. It is part of the [destination policy](rules.md#destination-policy). A refused
 destination gets `403 Forbidden` (HTTP) or reply `0x02` (SOCKS5), is logged with
 `destination not allowed`, and is counted in `ghost_listener_denied_total`. It also applies to
-every datagram of a SOCKS5 UDP association.
+every datagram of a SOCKS5 UDP association, and to every `direct-tcpip` channel of an `sshd://`
+listener (the channel is refused).
 
 On a **chain node**: gost's split routing. A target that matches goes around this hop **and every
 later hop**: it is dialled from the previous hop, or directly if this is the first hop. With `~`,
 only matching targets use this hop. The rule is matched against the host the client asked for (a
 name or an IP literal); names are not resolved for this. Direct connections are still subject to
-the listener's destination policy. Hop bypass does not apply to SOCKS5 BIND, which always uses the
-whole chain.
+the listener's destination policy. Hop bypass does not apply to SOCKS5 BIND or to UDP through the
+chain, which always use the whole chain.
 
 ## allowLocal
 
 | | |
 |---|---|
 | Type | `BOOL` |
-| Valid on | proxy listeners |
+| Valid on | proxy listeners, `sshd://` listeners |
 | Default | `false` |
 | Example | `:8080?allowLocal=true` |
 
@@ -179,14 +186,15 @@ credentials from the metadata service.
 | | |
 |---|---|
 | Type | `RULES` |
-| Valid on | proxy listeners, `tcp://` and `udp://` listeners |
+| Valid on | proxy listeners, `sshd://`, `tcp://` and `udp://` listeners |
 | Default | none: every address may connect |
 | Example | `:8080?admission=~10.0.0.0/8,192.168.0.0/16` |
 
 Client addresses that are refused; with `~`, the only addresses that are allowed. A refused TCP
 connection is closed at once, before a byte is read or written, and counted in
 `ghost_listener_dropped_total`; nothing is logged. A refused UDP datagram is dropped and counted
-the same way.
+the same way; on `quic` and `kcp` listeners, a refused client's connection or session is not
+opened.
 
 Only address and network rules can match: a client is an IP address, so name rules never match.
 IPv4-mapped IPv6 addresses are treated as the IPv4 address. Behind a reverse proxy, a load
@@ -198,21 +206,22 @@ of the proxy in front.
 | | |
 |---|---|
 | Type | `SIZE` |
-| Valid on | proxy listeners, `tcp://` listeners |
+| Valid on | proxy listeners, `sshd://` and `tcp://` listeners |
 | Default | unlimited |
 | Example | `:8080?limiter.in=1MB&limiter.out=10MB` |
 
 Bandwidth of the whole listener, shared by all its connections. `in` is what clients send, `out` is
 what clients receive. A port range shares one limit across all its ports. Bursts up to one second's
 worth are allowed. Applies to tunnelled bytes after the handshake, on TCP connections and on each
-mws stream. Does not apply to UDP (SOCKS5 UDP ASSOCIATE, `udp://`).
+stream (`mws`, `h2`, `quic`, `kcp`) or SSH channel. Does not apply to UDP (SOCKS5 UDP ASSOCIATE,
+UDP tunnels, `udp://`).
 
 ## limiter.conn.in, limiter.conn.out
 
 | | |
 |---|---|
 | Type | `SIZE` |
-| Valid on | proxy listeners, `tcp://` listeners |
+| Valid on | proxy listeners, `sshd://` and `tcp://` listeners |
 | Default | unlimited |
 | Example | `http://:8080?limiter.conn.out=5MB` |
 
@@ -224,13 +233,15 @@ whichever is stricter at the moment applies.
 | | |
 |---|---|
 | Type | `N` |
-| Valid on | proxy listeners, `tcp://` listeners |
+| Valid on | proxy listeners, `sshd://` and `tcp://` listeners |
 | Default | unlimited (the global limit of 4096 still applies) |
 | Example | `:8080?climiter=100` |
 
 At most `N` TCP connections at once on this listener, counting connections in their handshake and
 open tunnels. A further client is closed at once and counted in `ghost_listener_dropped_total`.
-A port range shares one limit. On `mws` / `mwss` listeners it counts TCP connections, not streams.
+A port range shares one limit. On `mws`, `mwss`, `h2` and `h2c` listeners it counts TCP connections,
+not streams; on `quic` QUIC connections, on `kcp` KCP sessions, on `sshd://` SSH connections, not
+their channels.
 
 ## udp
 
@@ -241,11 +252,17 @@ A port range shares one limit. On `mws` / `mwss` listeners it counts TCP connect
 | Default | `false` |
 | Example | `socks5://:1080?udp=true` |
 
-Allow SOCKS5 UDP ASSOCIATE. Datagrams are relayed directly to their destinations, under the
-listener's [destination policy](rules.md#destination-policy). See
-[Protocols](protocols.md#udp-associate). Without it, UDP ASSOCIATE gets reply `0x02`.
+Allow SOCKS5 UDP ASSOCIATE, and gost's UDP tunnel (command `0xF3`, UDP over TCP), under the
+listener's [destination policy](rules.md#destination-policy). Without a chain, datagrams are
+relayed directly to their destinations; with `-F`, they go through the chain in a UDP tunnel to its
+last hop. See [Protocols](protocols.md#udp-associate). Without `udp=true`, both commands get reply
+`0x02`.
 
-Error: `udp:// and udp=true relay directly and cannot be used with -F` when a chain is given.
+A server that receives UDP tunnels from `udp://` or `udp=true` clients with a chain needs
+`udp=true` too.
+
+Error: `UDP goes through a -F chain only if its last hop is socks5:// (with udp=true on that
+server)` when the chain's last hop is not SOCKS5.
 
 ## bind
 
@@ -268,12 +285,17 @@ The ports opened by BIND have no authentication: anyone who can reach them reach
 |---|---|
 | Alias | `ws.path` |
 | Type | a string starting with `/` |
-| Valid on | listeners and chain nodes with a WebSocket transport |
-| Default | `/ws` (as in gost) |
+| Valid on | listeners and chain nodes with a WebSocket or HTTP/2 transport |
+| Default | WebSocket: `/ws` (as in gost); HTTP/2: none |
 | Example | `mwss://:443?certFile=…&keyFile=…&path=/api/stream` |
 
-The HTTP path of the WebSocket endpoint. A listener answers `404 Not Found` to any other path or
-to a method other than `GET`; the query string is ignored. A chain node requests this path.
+WebSocket: the HTTP path of the WebSocket endpoint. A listener answers `404 Not Found` to any other
+path or to a method other than `GET`; the query string is ignored. A chain node requests this path.
+
+HTTP/2 (`h2`, `h2c`), as in gost: without `path=`, each tunnel is a `CONNECT` request, and a
+listener accepts only `CONNECT`. With `path=`, each tunnel is a `GET` of that path, and a listener
+accepts any request whose path and query are exactly `path=`. Anything else gets
+`400 Bad Request`. Both sides must agree.
 
 Error: `path: must start with /` (or `ws.path: must start with /`).
 
@@ -283,13 +305,100 @@ Error: `path: must start with /` (or `ws.path: must start with /`).
 |---|---|
 | Alias | `ws.host` |
 | Type | a string |
-| Valid on | chain nodes with a WebSocket transport |
+| Valid on | chain nodes with a WebSocket or HTTP/2 transport |
 | Default | the node's `host:port` |
 | Example | `socks5+wss://u:pw@203.0.113.7:443?host=cdn.example.com` |
 
-The `Host` header of the WebSocket request, for reverse proxies and CDNs that route by name. The TCP
+The `Host` header of the WebSocket request, or the authority (`:authority`, the `CONNECT` target)
+of the HTTP/2 request, for reverse proxies and CDNs that route by name. The TCP
 connection still goes to the node's address, and the TLS server name (SNI and certificate check)
 stays the node's host.
+
+## kcp.*
+
+Settings of the `kcp` transport, with gost's names and defaults. Valid on `kcp` listeners and chain
+nodes.
+
+| Parameter | Type | Default | Meaning |
+|---|---|---|---|
+| `kcp.key` | a string | empty | The shared secret. The packet key is PBKDF2-SHA1(`kcp.key`, `kcp-go`, 4096 rounds). Must match the peer. gost's own default when no `kcp.key` is given in the URL is also empty. |
+| `kcp.crypt` | `aes`, `aes-192`, `aes-128`, `none` | `aes` (AES-256) | The packet cipher, AES in CFB mode as kcp-go. Must match the peer. |
+| `kcp.mode` | `normal`, `fast`, `fast2`, `fast3` | `fast` | KCP's retransmission profile: `fast2` and `fast3` resend sooner and use more bandwidth. |
+| `kcp.mtu` | a number, 100–1500 | `1350` | Largest UDP packet sent. |
+| `kcp.sndwnd`, `kcp.rcvwnd` | a number, at most 65535 | `1024` | Send and receive windows, in packets. |
+| `kcp.nocomp` | `BOOL` | `false` | `true` turns off snappy compression of the stream. Must match the peer. |
+
+Only `kcp.key`, `kcp.crypt` and `kcp.nocomp` must be the same on both sides; mode, MTU and windows
+are local. Packets with an FEC header from gost are read (data shards; parity shards are ignored);
+none are sent, so lost packets are resent by KCP. A chain node reaches its node over IPv4.
+
+Not supported: the other kcp-go ciphers (`sm4`, `tea`, `xor`, `blowfish`, `twofish`, `cast5`,
+`3des`, `xtea`, `salsa20`), gost's `kcp.tcp` (fake TCP) mode, `kcp.configFile`, and the
+`kcp.keepalive`, `kcp.smuxver`, `kcp.smuxbuf`, `kcp.streambuf`, `kcp.interval` and `kcp.dscp`
+settings (`unknown parameter`).
+
+Errors: `kcp.crypt: "sm4" is not supported (aes, aes-192, aes-128, none)`,
+`kcp.mode: "x" is not normal, fast, fast2 or fast3`, `kcp.mtu: must be 100-1500`,
+`kcp.mtu: "x" is not a number`, `kcp.sndwnd: too large`, `kcp.nocomp: "x" is not true or false`.
+
+## privateKeyFile, passphrase
+
+| | |
+|---|---|
+| Type | `FILE` (an SSH private key, as `ssh-keygen` writes it); `passphrase`: a string |
+| Valid on | `sshd://` listeners (`privateKeyFile` required); `sshd` chain nodes |
+| Default | none |
+| Example | `sshd://:2222?privateKeyFile=/etc/ghost/ssh_host_ed25519_key` |
+
+On a **listener**: the server's host key. Make one with
+`ssh-keygen -t ed25519 -N '' -f ssh_host_ed25519_key`. Without it:
+`sshd://0.0.0.0:2222 needs privateKeyFile= (its SSH host key)`.
+
+On a **chain node**: the user's key to log in with. It is tried first; a password in the URL is
+tried after it. A node needs `user@` and at least one of the two:
+`sshd://h:22 needs user@ (with :password or privateKeyFile=)`.
+
+`passphrase=` decrypts an encrypted key. A leading `~/` is the home directory. A file that cannot
+be read or parsed: `privateKeyFile <path>: <reason>`.
+
+## authorizedKeys
+
+| | |
+|---|---|
+| Type | `FILE`, in OpenSSH's `authorized_keys` format |
+| Valid on | `sshd://` listeners |
+| Default | none: password logins only |
+| Example | `sshd://:2222?privateKeyFile=host_key&authorizedKeys=/etc/ghost/authorized_keys` |
+
+Public keys that may log in, under any user name. With it, the listener needs no password:
+`user:pass@` and `authFile=` become optional, and `GHOST_AUTH` is not used. When passwords are set
+too, both methods are offered. Options in the file (`from=`, `command=`, …) are ignored. An unreadable or
+malformed file: `authorizedKeys <path>: <reason>`.
+
+## hostKey, hostKeyFile, insecureSkipHostKeyVerify
+
+| | |
+|---|---|
+| Alias | `knownHostsFile` for `hostKeyFile` |
+| Type | `hostKey`: a fingerprint or a public key; `hostKeyFile`: `FILE`; `insecureSkipHostKeyVerify`: `BOOL` |
+| Valid on | `sshd` chain nodes |
+| Default | the server's key must be in `~/.ssh/known_hosts` |
+| Example | `sshd://me@bastion:22?privateKeyFile=~/.ssh/id_ed25519&hostKey=SHA256:AbC…` |
+
+How the SSH server's host key is checked, in this order:
+
+| Given | The server's key must |
+|---|---|
+| `insecureSkipHostKeyVerify=true` | nothing: any key is accepted. Only for tests. |
+| `hostKey=SHA256:…` | have this SHA-256 fingerprint, as `ssh-keygen -lf` prints it |
+| `hostKey=ssh-ed25519 AAAA…` | be this public key, in `authorized_keys` format. `%XX` escapes are decoded, so gost's `%2B` for `+` and `%20` for the space work. |
+| `hostKeyFile=FILE` | be listed for the node's host and port in this `known_hosts` file |
+| none of them | be listed in `~/.ssh/known_hosts` |
+
+A key that does not match is logged as
+`sshd <addr>: unknown host key SHA256:… (set hostKey=, hostKeyFile= or insecureSkipHostKeyVerify=true)`
+and the login fails; the logged fingerprint is the one to check and put in `hostKey=`. A host
+certificate is accepted only with `insecureSkipHostKeyVerify=true`.
 
 ## ttl
 
@@ -300,8 +409,8 @@ stays the node's host.
 | Default | `60s` |
 | Example | `udp://:5353/1.1.1.1:53?ttl=10s` |
 
-A client's session (its own socket to the target) ends after this long without a datagram in
-either direction. The next datagram from that client starts a new session with a new source port.
+A client's session (its own socket to the target, or its UDP tunnel through the chain) ends after
+this long without a datagram in either direction. The next datagram from that client starts a new session with a new source port.
 `0` ends every session at once, so no replies arrive: use a positive value.
 
 ## strategy
@@ -338,8 +447,8 @@ Error: `strategy: "x" is not round, random or fifo`.
 | Example | `?maxFails=3` |
 
 Failures in a row after which a node (or target) is unavailable. A success resets the count. On
-`udp://`, a target fails only when its name cannot be resolved or a socket cannot be opened: UDP
-has no connection that could fail.
+`udp://`, a target fails only when its name cannot be resolved or a socket (with a chain: the UDP
+tunnel) cannot be opened: UDP has no connection that could fail.
 
 ## failTimeout
 

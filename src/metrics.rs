@@ -72,20 +72,23 @@ impl AsyncWrite for Counted {
     }
 }
 
-pub async fn serve_metrics(l: TcpListener, listeners: Arc<Vec<Arc<Node>>>, chain: Arc<Vec<Hop>>) {
+/// Chains by name: the -F chain is unnamed, a config file names them.
+pub type Chains = Arc<Vec<(String, Arc<Vec<Hop>>)>>;
+
+pub async fn serve_metrics(l: TcpListener, listeners: Arc<Vec<Arc<Node>>>, chains: Chains) {
     loop {
         let Ok((mut c, _)) = l.accept().await else {
             tokio::time::sleep(Duration::from_millis(100)).await;
             continue;
         };
-        let (listeners, chain) = (listeners.clone(), chain.clone());
+        let (listeners, chains) = (listeners.clone(), chains.clone());
         tokio::spawn(async move {
             let mut head = [0u8; 1024];
             let Ok(Ok(n)) = timeout(Duration::from_secs(5), c.read(&mut head)).await else {
                 return;
             };
             let resp = if head[..n].starts_with(b"GET /metrics ") || head[..n].starts_with(b"GET /metrics?") {
-                let body = render(&listeners, &chain);
+                let body = render(&listeners, &chains);
                 format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
@@ -103,7 +106,7 @@ fn label(v: &str) -> String {
     v.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n")
 }
 
-pub fn render(listeners: &[Arc<Node>], chain: &[Hop]) -> String {
+pub fn render(listeners: &[Arc<Node>], chains: &[(String, Arc<Vec<Hop>>)]) -> String {
     let mut out = format!(
         "# HELP ghost_build_info Version of the running proxy.\n# TYPE ghost_build_info gauge\n\
          ghost_build_info{{version=\"{}\"}} 1\n",
@@ -152,20 +155,27 @@ pub fn render(listeners: &[Arc<Node>], chain: &[Hop]) -> String {
             out += &format!("ghost_listener_{name}{{listener=\"{l}\"}} {}\n", get(field(&n.stats)));
         }
     }
+    // hop="1",node="..." for the -F chain; chain="name",hop=... for a config file's chains
     let nodes = || {
-        chain
-            .iter()
-            .enumerate()
-            .flat_map(|(h, hop)| hop.nodes.iter().enumerate().map(move |(i, n)| (h + 1, hop, i, n)))
+        chains.iter().flat_map(|(name, chain)| {
+            let c = match name.as_str() {
+                "" => String::new(),
+                n => format!("chain=\"{}\",", label(n)),
+            };
+            chain.iter().enumerate().flat_map(move |(h, hop)| {
+                let c = c.clone();
+                hop.nodes
+                    .iter()
+                    .enumerate()
+                    .map(move |(i, n)| (format!("{c}hop=\"{}\"", h + 1), hop, i, n))
+            })
+        })
     };
     out += "# HELP ghost_chain_node_up 1 if the node is used, 0 while it waits out failTimeout.\n\
             # TYPE ghost_chain_node_up gauge\n";
     for (h, hop, i, n) in nodes() {
         let l = label(&format!("{}://{}", n.name(), n.addr));
-        out += &format!(
-            "ghost_chain_node_up{{hop=\"{h}\",node=\"{l}\"}} {}\n",
-            hop.available(i) as u8
-        );
+        out += &format!("ghost_chain_node_up{{{h},node=\"{l}\"}} {}\n", hop.available(i) as u8);
     }
     for (name, help, field) in [
         (
@@ -180,10 +190,7 @@ pub fn render(listeners: &[Arc<Node>], chain: &[Hop]) -> String {
         out += &format!("# HELP ghost_chain_node_{name} {help}\n# TYPE ghost_chain_node_{name} counter\n");
         for (h, _, _, n) in nodes() {
             let l = label(&format!("{}://{}", n.name(), n.addr));
-            out += &format!(
-                "ghost_chain_node_{name}{{hop=\"{h}\",node=\"{l}\"}} {}\n",
-                get(field(&n.stats))
-            );
+            out += &format!("ghost_chain_node_{name}{{{h},node=\"{l}\"}} {}\n", get(field(&n.stats)));
         }
     }
     out

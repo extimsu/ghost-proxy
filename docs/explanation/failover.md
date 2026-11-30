@@ -58,7 +58,7 @@ be the fault of a node, of the node after it, or of nobody in the chain:
 | What happened | Blamed | Retried |
 |---|---|---|
 | connecting to the first hop's node failed or timed out | that node | yes |
-| TLS or WebSocket handshake with a node failed | that node | yes |
+| TLS, WebSocket, HTTP/2, QUIC, KCP or SSH setup with a node failed | that node | yes |
 | a node rejected our credentials, or spoke the protocol wrong | that node | yes |
 | a node answered, but could not reach the *next hop's* node | the next hop's node | yes |
 | the last hop answered, but could not reach the *destination* | nobody | no |
@@ -89,7 +89,8 @@ fails because of a chain node also counts against the target: the chain has retr
 the forward cannot tell the two apart.
 
 `udp://:53/a:53,b:53` picks a target per client session. UDP has no connection to fail, so a
-target only counts as failed when it cannot be resolved or a socket to it cannot be set up. A DNS
+target only counts as failed when it cannot be resolved or a socket to it cannot be set up (with
+a chain: when the UDP tunnel through the chain cannot be opened). A DNS
 server that silently drops your queries is not detected; for that, use a single target or a
 resolver that does its own failover.
 

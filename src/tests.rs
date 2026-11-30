@@ -1987,7 +1987,7 @@ async fn listener_counters_track_tunnels_bytes_and_failures() {
     assert_eq!((stat(&n.stats.auth_fails), stat(&n.stats.denied)), (1, 1));
     lock(&FAILS).remove(&ban_key("127.0.0.1".parse().unwrap()));
 
-    let text = render(std::slice::from_ref(&n), &chain);
+    let text = render(std::slice::from_ref(&n), &[(String::new(), chain.clone())]);
     let l = format!("listener=\"http://{addr}\"");
     for line in [
         format!("ghost_listener_connections_total{{{l}}} 1"),
@@ -2050,13 +2050,15 @@ async fn counted_streams_count_bytes_and_pass_flush_and_shutdown_through() {
 
 #[test]
 fn metrics_render_chain_nodes_and_escape_labels() {
-    let chain = [
+    let chain = Arc::new(vec![
         Hop::new(node("socks5://a:1,b:2?strategy=fifo")),
         Hop::new(node("https://c:3")),
-    ];
+    ]);
     chain[0].failed(0);
     chain[0].succeeded(1);
-    let text = render(&[], &chain);
+    let named = render(&[], &[("c0".into(), chain.clone())]);
+    assert!(named.contains("ghost_chain_node_up{chain=\"c0\",hop=\"1\",node=\"socks5://a:1\"}"));
+    let text = render(&[], &[(String::new(), chain)]);
     for line in [
         "ghost_chain_node_up{hop=\"1\",node=\"socks5://a:1\"} 0",
         "ghost_chain_node_up{hop=\"1\",node=\"socks5://b:2\"} 1",
@@ -2080,7 +2082,7 @@ fn metrics_render_chain_nodes_and_escape_labels() {
 async fn metrics_endpoint_serves_metrics_and_404_elsewhere() {
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = l.local_addr().unwrap();
-    tokio::spawn(serve_metrics(l, Arc::new(vec![]), Arc::new(vec![])));
+    tokio::spawn(serve_metrics(l, Arc::new(vec![]), Arc::default()));
     let get = |path: &'static str| async move {
         let mut s = TcpStream::connect(addr).await.unwrap();
         s.write_all(format!("GET {path} HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes())
@@ -2181,7 +2183,7 @@ async fn udp_target_success_resets_its_failures() {
     let n = node("udp://:0/127.0.0.1:9,127.0.0.1:9?maxFails=2&strategy=fifo");
     let sel = n.target_sel.as_ref().unwrap();
     sel.failed(0);
-    assert!(crate::forward::udp_connect(&n).await.is_ok());
+    assert!(crate::forward::udp_connect(&n, &[]).await.is_ok());
     sel.failed(0);
     assert!(sel.available(0), "one failure since the last success");
 }
@@ -2267,6 +2269,75 @@ fn udp_packet(target: &str, data: &[u8]) -> Vec<u8> {
     encode_addr(&mut p, target).unwrap();
     p.extend(data);
     p
+}
+
+#[tokio::test]
+async fn udp_goes_through_a_chain_in_a_udp_tunnel() {
+    let _l = LOOPBACK.read().await;
+    let echo = udp_echo().await;
+    let (exit, exit_node, _) = spawn_full("socks5://u:password-123@:0?udp=true", &[]).await;
+    let mid = spawn("http://u:password-123@:0", &[]).await;
+    let chain = vec![
+        format!("http://u:password-123@{mid}"),
+        format!("socks5://u:password-123@{exit}"),
+    ];
+
+    // udp:// forwarding through http -> socks5
+    let hops: Arc<Vec<Hop>> = Arc::new(chain.iter().map(|c| Hop::new(node(c))).collect());
+    let n = Arc::new(node(&format!("udp://127.0.0.1:0/{echo}")));
+    let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = sock.local_addr().unwrap();
+    tokio::spawn(udp_serve(sock, n.clone(), hops));
+    let c = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mut b = [0u8; 2048];
+    for msg in [&b"one"[..], b"two", &[7u8; 1400]] {
+        c.send_to(msg, addr).await.unwrap();
+        let (k, from) = within(c.recv_from(&mut b)).await.unwrap();
+        assert_eq!((&b[..k], from), (msg, addr));
+    }
+    assert_eq!(n.stats.conns.load(Relaxed), 1, "one session, one tunnel");
+    assert_eq!(exit_node.stats.conns.load(Relaxed), 1);
+    assert_eq!(exit_node.stats.bytes_in.load(Relaxed), 1406);
+
+    // SOCKS5 UDP ASSOCIATE on a listener with the same chain
+    let front = spawn("socks5://u:password-123@:0?udp=true", &chain).await;
+    let (_ctrl, relay) = socks5_cmd(&front, UDP_ASSOCIATE, "0.0.0.0:0").await;
+    let relay: SocketAddr = relay.unwrap().parse().unwrap();
+    c.send_to(&udp_packet(&format!("localhost:{}", echo.port()), b"named"), relay)
+        .await
+        .unwrap();
+    let (k, _) = within(c.recv_from(&mut b)).await.unwrap();
+    assert_eq!(
+        &b[..k],
+        &udp_packet(&echo.to_string(), b"named")[..],
+        "resolved at the exit"
+    );
+}
+
+#[tokio::test]
+async fn socks5_udp_tunnel_frames_datagrams_on_the_stream() {
+    let _l = LOOPBACK.read().await;
+    let echo = udp_echo().await.to_string();
+    let addr = spawn("socks5://u:password-123@:0?udp=true&bypass=127.0.0.9", &[]).await;
+    let (mut s, bound) = socks5_cmd(&addr, UDP_TUN, "0.0.0.0:0").await;
+    bound.unwrap();
+    let mut b = vec![0u8; 65536];
+    for msg in [&b"x"[..], &[1u8; 2000]] {
+        write_dgram(&mut s, &echo, msg).await.unwrap();
+        let (from, n) = within(read_dgram(&mut s, &mut b)).await.unwrap();
+        assert_eq!((from.as_str(), &b[..n]), (echo.as_str(), msg));
+    }
+    // a denied destination is dropped, the tunnel stays up
+    write_dgram(&mut s, "127.0.0.9:9", b"no").await.unwrap();
+    write_dgram(&mut s, &echo, b"still").await.unwrap();
+    let (_, n) = within(read_dgram(&mut s, &mut b)).await.unwrap();
+    assert_eq!(&b[..n], b"still");
+
+    let off = spawn("socks5://u:password-123@:0", &[]).await;
+    let (_s, r) = socks5_cmd(&off, UDP_TUN, "0.0.0.0:0").await;
+    assert!(is_denied(&r.unwrap_err()), "needs udp=true");
+    let (_s, r) = socks5_cmd(&addr, UDP_TUN, "0.0.0.0:5000").await;
+    assert!(r.is_err(), "bind mode is not supported");
 }
 
 #[tokio::test]
@@ -2501,7 +2572,7 @@ async fn udp_forward_relays_per_client_and_expires_idle_sessions() {
     let addr = sock.local_addr().unwrap();
     n.addr = addr.to_string();
     let n = Arc::new(n);
-    tokio::spawn(udp_serve(sock, n.clone()));
+    tokio::spawn(udp_serve(sock, n.clone(), Default::default()));
     let (a, b) = (
         UdpSocket::bind("127.0.0.1:0").await.unwrap(),
         UdpSocket::bind("127.0.0.1:0").await.unwrap(),
@@ -2542,7 +2613,7 @@ async fn udp_forward_admission() {
     let n = Arc::new(node(&format!("udp://127.0.0.1:0/{echo}?admission=~10.0.0.0/8")));
     let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let addr = sock.local_addr().unwrap();
-    tokio::spawn(udp_serve(sock, n.clone()));
+    tokio::spawn(udp_serve(sock, n.clone(), Default::default()));
     let c = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     c.send_to(b"x", addr).await.unwrap();
     let mut b = [0u8; 8];
@@ -3073,7 +3144,7 @@ fn parse_websocket_transports() {
     );
     assert_eq!(node("ws://h:1?ws.path=/a&ws.host=b").ws_path, "/a");
     for (bad, msg) in [
-        ("socks5+kcp://:1", "unknown transport \"kcp\""),
+        ("socks5+obfs4://:1", "unknown transport \"obfs4\""),
         ("ws://:1?path=ws", "must start with /"),
     ] {
         let e = Node::parse(bad).unwrap_err();
@@ -3189,6 +3260,106 @@ async fn mws_through_an_earlier_hop_uses_its_own_session() {
     assert_eq!(sn.stats.conns.load(Relaxed), 2);
 }
 
+#[cfg(feature = "kcp")]
+#[tokio::test]
+async fn kcp_tunnels_are_smux_streams_of_one_session() {
+    let _l = LOOPBACK.read().await;
+    let echo = echo_server().await;
+    for q in ["kcp.key=k1", "kcp.key=k2&kcp.crypt=none&kcp.nocomp=true&kcp.mode=fast3"] {
+        let mut n = node(&format!("socks5+kcp://u:password-123@127.0.0.1:0?{q}"));
+        let sock = UdpSocket::bind(&n.addr).await.unwrap();
+        n.addr = sock.local_addr().unwrap().to_string();
+        let n = Arc::new(n);
+        tokio::spawn(crate::kcp::serve(sock, n.clone(), Arc::default()));
+        let chain = [Hop::new(node(&format!("socks5+kcp://u:password-123@{}?{q}", n.addr)))];
+        let mut open = Vec::new();
+        for i in 0..3 {
+            let mut s = within(dial(&chain, &echo, &Policy::default())).await.unwrap();
+            echo_roundtrip(&mut s, format!("kcp {i}").as_bytes()).await;
+            open.push(s);
+        }
+        let big: Vec<u8> = (0..2 << 20).map(|i| (i % 251) as u8).collect();
+        let (mut r, mut w) = tokio::io::split(open.pop().unwrap());
+        let sent = big.clone();
+        let writer = tokio::spawn(async move { w.write_all(&sent).await.unwrap() });
+        let mut got = vec![0u8; big.len()];
+        within(r.read_exact(&mut got)).await.unwrap();
+        writer.await.unwrap();
+        assert!(got == big);
+        assert_eq!(n.stats.conns.load(Relaxed), 3);
+    }
+    // a wrong key is silence, not a tunnel
+    let mut n = node("socks5+kcp://u:password-123@127.0.0.1:0?kcp.key=right");
+    let sock = UdpSocket::bind(&n.addr).await.unwrap();
+    n.addr = sock.local_addr().unwrap().to_string();
+    tokio::spawn(crate::kcp::serve(sock, Arc::new(n.clone()), Arc::default()));
+    let chain = [Hop::new(node(&format!(
+        "socks5+kcp://u:password-123@{}?kcp.key=wrong",
+        n.addr
+    )))];
+    let r = tokio::time::timeout(Duration::from_secs(2), dial(&chain, &echo, &Policy::default())).await;
+    assert!(!matches!(r, Ok(Ok(_))));
+}
+
+#[cfg(feature = "h2")]
+#[tokio::test]
+async fn h2c_tunnels_share_one_connection_and_honour_path() {
+    let _l = LOOPBACK.read().await;
+    let echo = echo_server().await;
+    for (listen, path) in [
+        ("socks5+h2c://u:password-123@:0", ""),
+        ("auto+h2c://u:password-123@:0?path=/t", "?path=/t"),
+    ] {
+        let (server, sn, _) = spawn_full(listen, &[]).await;
+        let (front, fwd, _) = spawn_full(&format!("tcp://:0/{server}"), &[]).await;
+        let chain = [Hop::new(node(&format!("socks5+h2c://u:password-123@{front}{path}")))];
+        let mut open = Vec::new();
+        for i in 0..5 {
+            let mut s = within(dial(&chain, &echo, &Policy::default())).await.unwrap();
+            echo_roundtrip(&mut s, format!("stream {i}").as_bytes()).await;
+            open.push(s);
+        }
+        // a big transfer through one stream, past the flow-control windows
+        let big = vec![7u8; 3 << 20];
+        let (mut r, mut w) = tokio::io::split(open.pop().unwrap());
+        let sent = big.clone();
+        let writer = tokio::spawn(async move { w.write_all(&sent).await.unwrap() });
+        let mut got = vec![0u8; big.len()];
+        within(r.read_exact(&mut got)).await.unwrap();
+        writer.await.unwrap();
+        assert!(got == big);
+        assert_eq!(fwd.stats.conns.load(Relaxed), 1, "{listen}: one TCP connection");
+        assert_eq!(sn.stats.conns.load(Relaxed), 5, "{listen}: five tunnels");
+    }
+    // the wrong path, or none where one is set, is refused per stream
+    let server = spawn("socks5+h2c://u:password-123@:0?path=/t", &[]).await;
+    for path in ["", "?path=/other"] {
+        let chain = [Hop::new(node(&format!("socks5+h2c://u:password-123@{server}{path}")))];
+        let e = within(dial(&chain, &echo, &Policy::default())).await.err().unwrap();
+        assert!(e.to_string().contains("400"), "{e}");
+    }
+}
+
+#[cfg(feature = "h2")]
+#[tokio::test]
+async fn h2c_through_an_earlier_hop() {
+    let _l = LOOPBACK.read().await;
+    let echo = echo_server().await;
+    let first = spawn("http://u:password-123@:0", &[]).await;
+    let (second, sn, _) = spawn_full("h2c://u:password-123@:0", &[]).await;
+    let chain = [
+        Hop::new(node(&format!("http://u:password-123@{first}"))),
+        Hop::new(node(&format!("h2c://u:password-123@{second}"))),
+    ];
+    for i in 0..2 {
+        let mut s = within(dial(&chain, &echo, &Policy::default())).await.unwrap();
+        echo_roundtrip(&mut s, format!("two hops {i}").as_bytes()).await;
+    }
+    assert_eq!(sn.stats.conns.load(Relaxed), 2);
+    assert_eq!(node("h2c://:1").name(), "h2c");
+    assert_eq!(node("socks5+h2://:1").name(), "socks5+h2");
+}
+
 #[cfg(feature = "tls")]
 mod tls_tests {
     use super::*;
@@ -3252,12 +3423,65 @@ mod tls_tests {
         addr.replace("127.0.0.1", "localhost")
     }
 
+    #[cfg(feature = "quic")]
+    #[tokio::test]
+    async fn quic_tunnels_are_streams_of_one_connection() {
+        let _l = LOOPBACK.read().await;
+        let c = TestCert::new(&["localhost"]);
+        let echo = echo_server().await;
+        let mut n = node(&format!(
+            "socks5+quic://u:password-123@127.0.0.1:0?certFile={}&keyFile={}",
+            c.cert, c.key
+        ));
+        tls::setup_server(&mut n).unwrap();
+        let ep = crate::quic::listen(&n).unwrap();
+        n.addr = ep.local_addr().unwrap().to_string();
+        let n = Arc::new(n);
+        tokio::spawn(crate::quic::serve(ep, n.clone(), Arc::default()));
+        let mut hop = node(&format!(
+            "socks5+quic://u:password-123@{}?caFile={}",
+            local(&n.addr),
+            c.cert
+        ));
+        tls::setup_client(&mut hop).unwrap();
+        let chain = [Hop::new(hop)];
+        let mut open = Vec::new();
+        for i in 0..3 {
+            let mut s = within(dial(&chain, &echo, &Policy::default())).await.unwrap();
+            echo_roundtrip(&mut s, format!("quic {i}").as_bytes()).await;
+            open.push(s);
+        }
+        let big = vec![9u8; 4 << 20];
+        let (mut r, mut w) = tokio::io::split(open.pop().unwrap());
+        let sent = big.clone();
+        let writer = tokio::spawn(async move { w.write_all(&sent).await.unwrap() });
+        let mut got = vec![0u8; big.len()];
+        within(r.read_exact(&mut got)).await.unwrap();
+        writer.await.unwrap();
+        assert!(got == big);
+        assert_eq!(n.stats.conns.load(Relaxed), 3);
+        let conn = chain[0].nodes[0].quic.clone();
+        drop(open);
+        let mut s = within(dial(&chain, &echo, &Policy::default())).await.unwrap();
+        echo_roundtrip(&mut s, b"same connection").await;
+        assert!(Arc::ptr_eq(&conn, &chain[0].nodes[0].quic));
+    }
+
     #[tokio::test]
     async fn chain_through_wss_and_mwss_hops() {
         let _l = LOOPBACK.read().await;
         let c = TestCert::new(&["localhost"]);
         let echo = echo_server().await;
-        for scheme in ["wss://u:p@", "socks5+wss://u:p@", "mwss://u:p@", "socks5+mwss://u:p@"] {
+        for scheme in [
+            "wss://u:p@",
+            "socks5+wss://u:p@",
+            "mwss://u:p@",
+            "socks5+mwss://u:p@",
+            #[cfg(feature = "h2")]
+            "h2://u:p@",
+            #[cfg(feature = "h2")]
+            "socks5+h2://u:p@",
+        ] {
             let server = spawn(&c.listener(scheme), &[]).await;
             let proto = if scheme.starts_with("socks5") { "" } else { "http+" };
             let tcp = spawn(
@@ -3444,5 +3668,336 @@ mod tls_tests {
         assert!(client_err(format!("https://h:1?keyFile={}", c.key)).contains("go together"));
         assert!(client_err(format!("https://h:1?caFile={empty}")).contains("no certificates"));
         assert!(client_err("https://h:1?caFile=/nonexistent.pem".into()).contains("/nonexistent.pem"));
+    }
+}
+
+// ---------- config files ----------
+
+#[cfg(feature = "yaml")]
+#[test]
+fn config_file_maps_gost_services_and_chains_onto_nodes() {
+    let s = crate::config::from_str(
+        r#"
+services:
+- name: proxy
+  addr: ":8080"
+  bypass: no-ads
+  limiter: lim
+  climiter: cl
+  handler:
+    type: socks5
+    auther: users
+    chain: out
+    metadata: {udp: true}
+  listener:
+    type: wss
+    metadata: {path: /tunnel}
+- name: fwd
+  addr: 127.0.0.1:2222
+  admission: lan
+  handler: {type: tcp}
+  listener: {type: tcp}
+  forwarder:
+    nodes: [{name: a, addr: "10.0.0.5:22"}, {addr: "10.0.0.6:22"}]
+    selector: {strategy: fifo, maxFails: 2, failTimeout: 10s}
+chains:
+- name: out
+  hops:
+  - name: hop-0
+    selector: {strategy: rand}
+    nodes:
+    - name: a
+      addr: a.example:443
+      connector: {type: socks5, auth: {username: alice, password: "p@ss:w/rd?&x"}}
+      dialer: {type: mwss, metadata: {path: /m}}
+    - addr: b.example:8080
+  - shared
+hops:
+- name: shared
+  nodes: [{addr: "c.example:1080", connector: {type: http}}]
+authers:
+- name: users
+  auths: [{username: u1, password: password-123}, {username: u2, password: password-456}]
+bypasses:
+- name: no-ads
+  matchers: [".ads.example", "10.0.0.0/8"]
+admissions:
+- name: lan
+  whitelist: true
+  matchers: [192.168.0.0/16]
+limiters:
+- name: lim
+  limits: ["$ 10MB 20MB", "$$ 1MB"]
+climiters:
+- name: cl
+  limits: ["$ 100"]
+metrics: {addr: ":9000", path: /metrics}
+log: {level: info}
+"#,
+    )
+    .unwrap();
+    assert_eq!(s.metrics.as_deref(), Some(":9000"));
+    let (p, c) = &s.listen[0];
+    assert_eq!(
+        (p.name(), p.addr.as_str(), p.ws_path.as_str()),
+        ("socks5+wss".into(), "0.0.0.0:8080", "/tunnel")
+    );
+    assert!(p.udp);
+    assert_eq!(p.users.len(), 2);
+    assert!(p.policy.bypass.as_ref().is_some_and(|r| r.hit_host("x.ads.example")));
+    assert!(p.limits.listener_in.is_some() && p.limits.listener_out.is_some());
+    assert_eq!(p.limits.conn_in, Some(1 << 20));
+    assert!(p.limits.conn_out.is_none() && p.limits.conns.is_some());
+    let (name, hops) = &s.chains[*c];
+    assert_eq!(name, "out");
+    assert_eq!(hops.len(), 2);
+    let a = &hops[0][0];
+    assert_eq!(
+        (a.name(), a.ws_path.as_str(), a.strategy),
+        ("socks5+mwss".into(), "/m", Strategy::Random)
+    );
+    assert_eq!(
+        a.auth,
+        Some(("alice".into(), "p@ss:w/rd?&x".into())),
+        "credentials are not URL-parsed"
+    );
+    assert_eq!(hops[0][1].name(), "http");
+    assert_eq!(
+        (hops[1][0].name(), hops[1][0].addr.as_str()),
+        ("http".into(), "c.example:1080")
+    );
+    let (f, c) = &s.listen[1];
+    assert_eq!(*c, 0, "no chain");
+    assert_eq!(f.targets, ["10.0.0.5:22", "10.0.0.6:22"]);
+    assert_eq!(
+        (f.strategy, f.max_fails, f.fail_timeout),
+        (Strategy::Fifo, 2, Duration::from_secs(10))
+    );
+    assert!(
+        f.admission
+            .as_ref()
+            .is_some_and(|r| r.admits(ip("192.168.1.1")) && !r.admits(ip("10.0.0.1")))
+    );
+    let hop = Hop::group(hops[0].clone());
+    assert_eq!(hop.nodes.len(), 2);
+}
+
+#[cfg(all(feature = "yaml", feature = "kcp"))]
+#[test]
+fn config_file_maps_sshd_and_kcp() {
+    let s = crate::config::from_str(
+        r#"
+services:
+- addr: ":2222"
+  handler: {type: sshd, auth: {username: u, password: password-123}}
+  listener: {type: sshd, metadata: {privateKeyFile: /k/host}}
+- addr: ":8388"
+  handler: {type: socks5, auth: {username: u, password: password-123}}
+  listener: {type: kcp, metadata: {kcp.key: s3cret}}
+chains:
+- name: c
+  hops:
+  - nodes:
+    - addr: jump.example:22
+      connector: {type: sshd}
+      dialer: {type: sshd, auth: {username: me, password: pw}, metadata: {hostKey: "SHA256:abc"}}
+"#,
+    )
+    .unwrap();
+    let (ssh, kcp) = (&s.listen[0].0, &s.listen[1].0);
+    assert_eq!((ssh.scheme.as_str(), ssh.users.len()), ("sshd", 1));
+    assert!(ssh.params.contains(&("privateKeyFile".into(), "/k/host".into())));
+    assert_eq!(kcp.name(), "socks5+kcp");
+    let hop = &s.chains[1].1[0][0];
+    assert_eq!(hop.scheme, "sshd");
+    assert_eq!(hop.auth, Some(("me".into(), "pw".into())));
+    let e = crate::config::from_str("services:\n- addr: :1\n  handler: {type: sshd}\n  listener: {type: tls}\n");
+    assert!(e.err().unwrap().contains("sshd listener"));
+}
+
+#[cfg(feature = "yaml")]
+#[test]
+fn config_file_errors_name_the_place() {
+    for (bad, msg) in [
+        (
+            "services: [{addr: ':1', handler: {type: ss}}]",
+            "services[0].handler: handler type \"ss\"",
+        ),
+        (
+            "services: [{addr: ':1', handler: {chain: nope}}]",
+            "services[0]: no chain named \"nope\"",
+        ),
+        (
+            "services: [{addr: ':1', foo: 1}]",
+            "services[0]: \"foo\" is not supported",
+        ),
+        ("services: [{handler: {type: http}}]", "services[0].addr is required"),
+        ("api: {addr: ':1'}", "the file: \"api\" is not supported"),
+        ("services: [{addr: ':1', bypass: x}]", "no bypasses entry named \"x\""),
+        (
+            "services: [{addr: ':1', handler: {type: udp}, listener: {type: tcp}}]",
+            "needs a udp listener",
+        ),
+        (
+            "services: [{addr: ':1', handler: {metadata: {nope: 1}}}]",
+            "unknown parameter \"nope\"",
+        ),
+        ("chains: [{name: c, hops: [{name: h}]}]", "no hops entry named \"h\""),
+        ("metrics: {path: /m}", "only /metrics"),
+        (
+            "limiters: [{name: l, limits: ['1.2.3.4 1MB']}]\nservices: [{addr: ':1', limiter: l}]",
+            "only $ and $$",
+        ),
+        ("services: [{addr: 'u:p@:1'}]", "handler.auth"),
+        ("services: {addr: 1}", "services: expected a list"),
+    ] {
+        let e = crate::config::from_str(bad)
+            .err()
+            .unwrap_or_else(|| panic!("{bad} parsed"));
+        assert!(e.contains(msg), "{bad}: {e}");
+    }
+}
+
+#[cfg(feature = "ssh")]
+mod ssh_tests {
+    use super::*;
+    use std::sync::atomic::AtomicU32;
+
+    // test-only keys: the host key of the sshd listener, and a user key
+    const HOST_KEY: &str = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW\nQyNTUxOQAAACAacL8qD12pkJaIuud5WeWsiuRT62j++CvBJ+h1WEnfZAAAAIiTOXpEkzl6\nRAAAAAtzc2gtZWQyNTUxOQAAACAacL8qD12pkJaIuud5WeWsiuRT62j++CvBJ+h1WEnfZA\nAAAED1vsimwv4890waHDwh5gdM4D75SJ96H2FHzloEWtI+3xpwvyoPXamQloi653lZ5ayK\n5FPraP74K8En6HVYSd9kAAAABHRlc3QB\n-----END OPENSSH PRIVATE KEY-----\n";
+    const HOST_PUB: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBpwvyoPXamQloi653lZ5ayK5FPraP74K8En6HVYSd9k test";
+    const HOST_FP: &str = "SHA256:ehx23DJOXbO6L81lb3ZL8yS/goz/Ptd+Q9Ia2Cqbg40";
+    const USER_KEY: &str = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW\nQyNTUxOQAAACD3r1vQ+KAMKDWDOityRPTSvTnyLcgN+sHQ6xLjHRr7PQAAAIiC2yDDgtsg\nwwAAAAtzc2gtZWQyNTUxOQAAACD3r1vQ+KAMKDWDOityRPTSvTnyLcgN+sHQ6xLjHRr7PQ\nAAAED8ZPuTAxHCe/vf1fjqGh4KTWVSezIKqcJThh91O5zjtvevW9D4oAwoNYM6K3JE9NK9\nOfItyA36wdDrEuMdGvs9AAAABHRlc3QB\n-----END OPENSSH PRIVATE KEY-----\n";
+    const USER_PUB: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPevW9D4oAwoNYM6K3JE9NK9OfItyA36wdDrEuMdGvs9 test";
+
+    fn files() -> std::path::PathBuf {
+        static N: AtomicU32 = AtomicU32::new(0);
+        let dir = env::temp_dir().join(format!(
+            "ghost-proxy-ssh-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (f, v) in [("host", HOST_KEY), ("user", USER_KEY), ("authorized", USER_PUB)] {
+            std::fs::write(dir.join(f), v).unwrap();
+        }
+        std::fs::write(dir.join("known_hosts"), format!("[127.0.0.1]:{{port}} {HOST_PUB}\n")).unwrap();
+        dir
+    }
+
+    async fn sshd(q: &str) -> (String, Arc<Node>, std::path::PathBuf) {
+        let d = files();
+        let mut n = Node::parse(&format!(
+            "sshd://u:password-123@127.0.0.1:0?privateKeyFile={}&authorizedKeys={}{q}",
+            d.join("host").display(),
+            d.join("authorized").display()
+        ))
+        .unwrap();
+        crate::ssh::setup(&mut n, true).unwrap();
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        n.addr = l.local_addr().unwrap().to_string();
+        let n = Arc::new(n);
+        tokio::spawn(serve(l, n.clone(), Arc::default()));
+        (n.addr.clone(), n, d)
+    }
+
+    fn hop(url: &str) -> Result<Hop, String> {
+        let mut c = node(url);
+        crate::ssh::setup(&mut c, false)?;
+        Ok(Hop::new(c))
+    }
+
+    #[tokio::test]
+    async fn sshd_forwards_channels_on_one_connection() {
+        let _l = LOOPBACK.read().await;
+        let echo = echo_server().await;
+        let (addr, n, d) = sshd("&allowLocal=true").await;
+        let port = split_host_port(&addr).unwrap().1;
+        std::fs::write(d.join("known_hosts"), format!("[127.0.0.1]:{port} {HOST_PUB}\n")).unwrap();
+        let user_key = d.join("user").display().to_string();
+        let known = d.join("known_hosts").display().to_string();
+        for url in [
+            format!("sshd://u:password-123@{addr}?hostKey={HOST_FP}"),
+            format!("sshd://u:password-123@{addr}?hostKey={HOST_PUB}"),
+            format!("sshd://u:password-123@{addr}?hostKey={}", HOST_FP.replace('+', "%2B")),
+            format!("sshd://u:password-123@{addr}?hostKey={}", HOST_PUB.replace(' ', "%20")),
+            format!("sshd://u@{addr}?privateKeyFile={user_key}&hostKeyFile={known}"),
+            format!("sshd://u:wrong-pass@{addr}?privateKeyFile={user_key}&insecureSkipHostKeyVerify=true"),
+        ] {
+            let chain = [hop(&url).unwrap()];
+            let mut open = Vec::new();
+            for i in 0..3 {
+                let mut s = within(dial(&chain, &echo, &Policy::default()))
+                    .await
+                    .unwrap_or_else(|e| panic!("{url}: {e}"));
+                echo_roundtrip(&mut s, format!("ssh {i}").as_bytes()).await;
+                open.push(s);
+            }
+        }
+        assert_eq!(n.stats.conns.load(Relaxed), 18);
+        // the same connection carries a big transfer
+        let chain = [hop(&format!("sshd://u:password-123@{addr}?hostKey={HOST_FP}")).unwrap()];
+        let big: Vec<u8> = (0..2 << 20).map(|i| (i % 251) as u8).collect();
+        let (mut r, mut w) = tokio::io::split(within(dial(&chain, &echo, &Policy::default())).await.unwrap());
+        let sent = big.clone();
+        let writer = tokio::spawn(async move { w.write_all(&sent).await.unwrap() });
+        let mut got = vec![0u8; big.len()];
+        within(r.read_exact(&mut got)).await.unwrap();
+        writer.await.unwrap();
+        assert!(got == big);
+        // through an HTTP hop in front
+        let (front, _, _) = spawn_full("http://u:password-123@:0?allowLocal=true", &[]).await;
+        let chain = [
+            Hop::new(node(&format!("http://u:password-123@{front}"))),
+            hop(&format!("sshd://u:password-123@{addr}?hostKey={HOST_FP}")).unwrap(),
+        ];
+        let mut s = within(dial(&chain, &echo, &Policy::default())).await.unwrap();
+        echo_roundtrip(&mut s, b"behind http").await;
+    }
+
+    #[tokio::test]
+    async fn sshd_refuses_bad_keys_logins_and_targets() {
+        let _l = LOOPBACK.read().await;
+        let echo = echo_server().await;
+        let (addr, n, _) = sshd("").await;
+        let echo = &echo;
+        let fails = |url: String| async move {
+            let chain = [hop(&url).unwrap()];
+            within(dial(&chain, echo, &Policy::default()))
+                .await
+                .err()
+                .map(|e| e.to_string())
+        };
+        // another host key
+        let other = "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        assert!(
+            fails(format!("sshd://u:password-123@{addr}?hostKey={other}"))
+                .await
+                .is_some()
+        );
+        // no known_hosts entry
+        let d = files();
+        let empty = d.join("none").display().to_string();
+        assert!(
+            fails(format!("sshd://u:password-123@{addr}?hostKeyFile={empty}"))
+                .await
+                .is_some()
+        );
+        // a wrong password
+        let e = fails(format!("sshd://u:wrong-pass@{addr}?hostKey={HOST_FP}"))
+            .await
+            .unwrap();
+        assert!(e.contains("authentication failed"), "{e}");
+        assert!(n.stats.auth_fails.load(Relaxed) >= 1);
+        // the listener's policy: no loopback without allowLocal
+        let e = fails(format!("sshd://u:password-123@{addr}?hostKey={HOST_FP}"))
+            .await
+            .unwrap();
+        assert!(e.contains("ConnectFailed"), "{e}");
+        assert!(
+            hop(&format!("sshd://{addr}?insecureSkipHostKeyVerify=true"))
+                .unwrap_err()
+                .contains("needs user@")
+        );
     }
 }

@@ -9,6 +9,9 @@ pub enum Transport {
     Tcp,
     Ws,
     Mws,
+    H2, // h2 with TLS, h2c without
+    Quic,
+    Kcp,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -16,12 +19,17 @@ pub struct Node {
     pub scheme: String, // base protocol: auto | http | socks5 | tcp | udp | rtcp
     pub tls: bool,
     pub transport: Transport,
-    pub ws_path: String,                // ws: the HTTP path of the WebSocket endpoint
-    pub ws_host: Option<String>,        // ws chain node: Host header (default: the node's address)
-    pub mux: Arc<crate::mux::Pool>,     // mws chain node: its shared session
-    pub auth: Option<(String, String)>, // from the URL; what a chain hop sends
-    pub users: Vec<(String, String)>,   // who a listener lets in
-    pub tokens: Vec<String>,            // base64(user:pass) per user, for HTTP Basic
+    pub ws_path: String,                    // ws: the HTTP path of the WebSocket endpoint
+    pub ws_host: Option<String>,            // ws chain node: Host header (default: the node's address)
+    pub mux: Arc<crate::mux::Pool>,         // mws chain node: its shared session
+    pub h2: Arc<crate::http2::Pool>,        // h2 chain node: its shared connection
+    pub quic: Arc<crate::quic::Pool>,       // quic chain node: its shared connection
+    pub kcp: Option<crate::kcp::Config>,    // kcp node: its kcp.* settings
+    pub ssh: Option<Arc<crate::ssh::Keys>>, // sshd node: its keys, from ssh::setup
+    pub ssh_conn: Arc<crate::ssh::Pool>,    // sshd chain node: its shared connection
+    pub auth: Option<(String, String)>,     // from the URL; what a chain hop sends
+    pub users: Vec<(String, String)>,       // who a listener lets in
+    pub tokens: Vec<String>,                // base64(user:pass) per user, for HTTP Basic
     pub addr: String,
     pub addrs: Vec<String>,     // -F only: every address of the hop, `addr` is the first
     pub target: Option<String>, // the first of `targets`
@@ -45,6 +53,17 @@ pub struct Node {
     pub client_tls: Option<tls::Client>,
 }
 
+/// gost's kcp.* parameters that this transport reads.
+pub const KCP_PARAMS: [&str; 7] = [
+    "kcp.key",
+    "kcp.crypt",
+    "kcp.mode",
+    "kcp.mtu",
+    "kcp.sndwnd",
+    "kcp.rcvwnd",
+    "kcp.nocomp",
+];
+
 impl Node {
     pub fn parse(s: &str) -> Result<Node, String> {
         let (scheme, rest) = s.split_once("://").unwrap_or(("auto", s));
@@ -52,7 +71,7 @@ impl Node {
         // base+transport, as gost: http+tls, socks5+wss; a bare ws:// is auto (listener) / http (-F)
         let (base, transport) = match scheme.as_str() {
             "https" => ("http", "tls"),
-            t @ ("ws" | "wss" | "mws" | "mwss") => ("auto", t),
+            t @ ("ws" | "wss" | "mws" | "mwss" | "h2" | "h2c" | "quic" | "kcp") => ("auto", t),
             s => s.split_once('+').unwrap_or((s, "")),
         };
         let (scheme, transport, tls) = match transport {
@@ -62,9 +81,13 @@ impl Node {
             "wss" => (base, Transport::Ws, true),
             "mws" => (base, Transport::Mws, false),
             "mwss" => (base, Transport::Mws, true),
+            "h2" if cfg!(feature = "h2") => (base, Transport::H2, true),
+            "h2c" if cfg!(feature = "h2") => (base, Transport::H2, false),
+            "quic" if cfg!(feature = "quic") => (base, Transport::Quic, true),
+            "kcp" if cfg!(feature = "kcp") => (base, Transport::Kcp, false),
             t => {
                 return Err(format!(
-                    "unknown transport {t:?} in {s:?} (use tls, ws, wss, mws or mwss)"
+                    "unknown transport {t:?} in {s:?} (use tls, ws, wss, mws, mwss, h2, h2c, quic or kcp)"
                 ));
             }
         };
@@ -119,6 +142,13 @@ impl Node {
                 "ttl" => "ttl",
                 "path" | "ws.path" => "path",
                 "host" | "ws.host" => "host",
+                "privateKeyFile" => "privateKeyFile",
+                "passphrase" => "passphrase",
+                "authorizedKeys" => "authorizedKeys",
+                "hostKey" => "hostKey",
+                "hostKeyFile" | "knownHostsFile" => "hostKeyFile",
+                "insecureSkipHostKeyVerify" => "insecureSkipHostKeyVerify",
+                k if KCP_PARAMS.contains(&k) => KCP_PARAMS[KCP_PARAMS.iter().position(|p| *p == k).expect("listed")],
                 _ => return Err(format!("unknown parameter {k:?} in {s:?}")),
             };
             if n.keys.contains(&key) {
@@ -128,6 +158,13 @@ impl Node {
             let rate = || parse_size(v).map(|r| Some(Arc::new(Bucket::new(r)))).map_err(bad);
             match key {
                 "cert" | "key" | "ca" => n.params.push((key.to_string(), v.to_string())),
+                k if k.starts_with("kcp.") => n.params.push((key.to_string(), v.to_string())),
+                "privateKeyFile"
+                | "passphrase"
+                | "authorizedKeys"
+                | "hostKey"
+                | "hostKeyFile"
+                | "insecureSkipHostKeyVerify" => n.params.push((key.to_string(), v.to_string())),
                 "bypass" => n.policy.bypass = Some(Rules::parse(v).map_err(bad)?),
                 "admission" => n.admission = Some(Rules::parse(v).map_err(bad)?),
                 "allowLocal" => allow_local = parse_bool(v).map_err(bad)?,
@@ -148,8 +185,11 @@ impl Node {
                 _ => n.ttl = parse_duration(v).map_err(bad)?,
             }
         }
+        if n.transport == Transport::Kcp {
+            n.kcp = Some(crate::kcp::Config::parse(&n.params)?);
+        }
         // Proxy clients may not reach the proxy host itself unless allowed.
-        n.policy.deny_local = ["auto", "http", "socks5"].contains(&n.scheme.as_str()) && !allow_local;
+        n.policy.deny_local = ["auto", "http", "socks5", "sshd"].contains(&n.scheme.as_str()) && !allow_local;
         n.refresh_tokens();
         let (addr, target) = hostpart.split_once('/').unwrap_or((hostpart, ""));
         // a,b,c: several nodes for one chain hop; :8000-8003 a range of listen ports
@@ -207,10 +247,10 @@ impl Node {
         if hi - lo >= MAX_PORT_RANGE {
             return Err(format!("port range {lo}-{hi} is larger than {MAX_PORT_RANGE} ports"));
         }
-        if let Some((tlo, thi)) = self.target_ports {
-            if thi - tlo != hi - lo {
-                return Err(format!("port ranges {lo}-{hi} and {tlo}-{thi} differ in size"));
-            }
+        if let Some((tlo, thi)) = self.target_ports
+            && thi - tlo != hi - lo
+        {
+            return Err(format!("port ranges {lo}-{hi} and {tlo}-{thi} differ in size"));
         }
         let with_port = |addr: &str, p: u16| {
             addr.rsplit_once(':')
@@ -244,6 +284,10 @@ impl Node {
             (Transport::Ws, true) => "wss",
             (Transport::Mws, false) => "mws",
             (Transport::Mws, true) => "mwss",
+            (Transport::H2, false) => "h2c",
+            (Transport::H2, true) => "h2",
+            (Transport::Quic, _) => "quic",
+            (Transport::Kcp, _) => "kcp",
         };
         match (self.scheme.as_str(), t) {
             (s, "") => s.into(),
@@ -347,7 +391,7 @@ pub fn parse_duration(v: &str) -> Result<Duration, String> {
     num.checked_mul(secs).map(Duration::from_secs).ok_or_else(bad)
 }
 
-fn parse_bool(v: &str) -> Result<bool, String> {
+pub fn parse_bool(v: &str) -> Result<bool, String> {
     match v {
         "true" | "1" => Ok(true),
         "false" | "0" => Ok(false),

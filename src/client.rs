@@ -108,21 +108,31 @@ pub struct Hop {
 
 impl Hop {
     pub fn new(n: Node) -> Hop {
-        let nodes: Vec<Node> = n
-            .addrs
+        Hop::group(vec![n])
+    }
+
+    /// A hop of several nodes, each with its own protocol, transport and credentials (as a
+    /// config file's hop has them). The first node's strategy and bypass apply to the hop.
+    pub fn group(group: Vec<Node>) -> Hop {
+        let nodes: Vec<Node> = group
             .iter()
-            .map(|a| Node {
-                addr: a.clone(),
-                addrs: vec![a.clone()],
-                stats: Default::default(),
-                mux: Default::default(),
-                ..n.clone()
+            .flat_map(|n| {
+                n.addrs.iter().map(|a| Node {
+                    addr: a.clone(),
+                    addrs: vec![a.clone()],
+                    stats: Default::default(),
+                    mux: Default::default(),
+                    h2: Default::default(),
+                    quic: Default::default(),
+                    ssh_conn: Default::default(),
+                    ..n.clone()
+                })
             })
             .collect();
         Hop {
-            sel: Selector::new(nodes.len(), &n),
+            sel: Selector::new(nodes.len(), &group[0]),
             nodes,
-            bypass: n.policy.bypass,
+            bypass: group[0].policy.bypass.clone(),
         }
     }
 
@@ -164,6 +174,13 @@ pub async fn dial(chain: &[Hop], target: &str, policy: &Policy) -> io::Result<St
 pub const CONNECT: u8 = 1;
 pub const BIND: u8 = 2;
 
+/// A UDP tunnel (gost's UDP over TCP) to the chain's last hop, a SOCKS5 node.
+pub async fn dial_udp(chain: &[Hop]) -> io::Result<Stream> {
+    dial_cmd(chain, "0.0.0.0:0", &Policy::default(), UDP_TUN)
+        .await
+        .map(|(s, _)| s)
+}
+
 /// Ask the chain's last hop (a SOCKS5 node) to listen on `addr`; returns the stream and the
 /// address it bound. The stream then waits for the second BIND reply.
 pub async fn dial_bind(chain: &[Hop], addr: &str) -> io::Result<(Stream, String)> {
@@ -172,14 +189,14 @@ pub async fn dial_bind(chain: &[Hop], addr: &str) -> io::Result<(Stream, String)
 
 async fn dial_cmd(chain: &[Hop], target: &str, policy: &Policy, cmd: u8) -> io::Result<(Stream, String)> {
     let host = split_host_port(target).map_or(target, |(h, _)| h);
-    if cmd == BIND {
+    if cmd != CONNECT {
         // the port is opened on the last hop, so the whole chain is used
         if chain.last().is_none_or(|h| h.nodes[0].scheme != "socks5") {
-            return Err(err("bind needs a chain ending in a socks5 node"));
+            return Err(err(format!("{} needs a chain ending in a socks5 node", cmd_name(cmd))));
         }
     }
     let chain = match cmd {
-        BIND => chain,
+        BIND | UDP_TUN => chain,
         _ => &chain[..chain.iter().position(|h| h.skips(host)).unwrap_or(chain.len())],
     };
     if chain.is_empty() {
@@ -220,32 +237,41 @@ async fn dial_once(
     let mut prev: Option<Stream> = None;
     for i in 0..chain.len() {
         let n = node(i);
-        let mut s = hop_transport(n, prev.take()).await.map_err(|e| (Some(i), e))?;
         let last = i + 1 == chain.len();
         let next = if last { target } else { &node(i + 1).addr };
-        let res = match n.scheme.as_str() {
-            "http" => http_connect(&mut s, n, next).await.map(|_| String::new()),
-            _ => socks5_request(&mut s, n, next, if last { cmd } else { CONNECT }).await,
+        // ConnectionRefused: the hop answered, but could not reach `next`.
+        let blame = |e: io::Error| {
+            let who = match (is_denied(&e), e.kind() == io::ErrorKind::ConnectionRefused) {
+                (true, _) => None,
+                (false, true) => (!last).then_some(i + 1),
+                (false, false) => Some(i),
+            };
+            (who, e)
         };
-        match res {
-            Ok(bound) if last => return Ok((s, bound)),
-            Ok(_) => prev = Some(s),
-            Err(e) => {
-                // ConnectionRefused: the hop answered, but could not reach `next`.
-                let blame = match (is_denied(&e), e.kind() == io::ErrorKind::ConnectionRefused) {
-                    (true, _) => None,
-                    (false, true) => (!last).then_some(i + 1),
-                    (false, false) => Some(i),
-                };
-                return Err((blame, e));
-            }
+        // sshd: the SSH connection is the transport, a direct-tcpip channel the request
+        let (s, bound) = if n.scheme == "sshd" {
+            (
+                crate::ssh::channel(n, prev.take(), next).await.map_err(blame)?,
+                String::new(),
+            )
+        } else {
+            let mut s = hop_transport(n, prev.take()).await.map_err(|e| (Some(i), e))?;
+            let bound = match n.scheme.as_str() {
+                "http" => http_connect(&mut s, n, next).await.map(|_| String::new()),
+                _ => socks5_request(&mut s, n, next, if last { cmd } else { CONNECT }).await,
+            };
+            (s, bound.map_err(blame)?)
+        };
+        match last {
+            true => return Ok((s, bound)),
+            false => prev = Some(s),
         }
     }
     unreachable!("the last hop returns")
 }
 
 /// The connection to a hop's node, ready for its proxy protocol: TCP (or the tunnel through the
-/// previous hops), then TLS, then WebSocket and smux as its scheme says.
+/// previous hops), then TLS, then WebSocket and smux, or HTTP/2, as its scheme says.
 async fn hop_transport(n: &Node, prev: Option<Stream>) -> io::Result<Stream> {
     let wrap = |s: Stream| async move {
         let s = match &n.client_tls {
@@ -253,8 +279,8 @@ async fn hop_transport(n: &Node, prev: Option<Stream>) -> io::Result<Stream> {
             None => s,
         };
         match n.transport {
-            Transport::Tcp => Ok(s),
-            _ => ws::connect(s, n.ws_host.as_deref().unwrap_or(&n.addr), &n.ws_path).await,
+            Transport::Ws | Transport::Mws => ws::connect(s, n.ws_host.as_deref().unwrap_or(&n.addr), &n.ws_path).await,
+            _ => Ok(s),
         }
     };
     let tcp = || async { Ok::<Stream, io::Error>(Box::new(connect(&n.addr).await?)) };
@@ -262,6 +288,12 @@ async fn hop_transport(n: &Node, prev: Option<Stream>) -> io::Result<Stream> {
         // the first hop's session is kept and shared; one through earlier hops is not
         (Transport::Mws, None) => Box::new(n.mux.stream(|| async { wrap(tcp().await?).await }).await?),
         (Transport::Mws, Some(p)) => Box::new(crate::mux::Session::new(wrap(p).await?, true).open().await?),
+        (Transport::H2, None) => Box::new(n.h2.stream(|| async { wrap(tcp().await?).await }, n).await?),
+        (Transport::H2, Some(p)) => Box::new(crate::http2::Pool::default().stream(|| wrap(p), n).await?),
+        (Transport::Quic, None) => n.quic.stream(n).await?,
+        (Transport::Quic, Some(_)) => return Err(err("quic: only the first hop can use QUIC")),
+        (Transport::Kcp, None) => Box::new(n.mux.stream(|| crate::kcp::connect(n)).await?),
+        (Transport::Kcp, Some(_)) => return Err(err("kcp: only the first hop can use KCP")),
         (_, None) => wrap(tcp().await?).await?,
         (_, Some(p)) => wrap(p).await?,
     })
@@ -339,15 +371,15 @@ pub async fn socks5_request<S: AsyncRead + AsyncWrite + Unpin + ?Sized>(
     let mut req = vec![5, cmd, 0];
     encode_addr(&mut req, target)?;
     send(s, &req).await?;
-    socks5_reply(
-        s,
-        &format!(
-            "socks5 {}: {} {target}",
-            node.addr,
-            if cmd == BIND { "bind" } else { "connect" }
-        ),
-    )
-    .await
+    socks5_reply(s, &format!("socks5 {}: {} {target}", node.addr, cmd_name(cmd))).await
+}
+
+fn cmd_name(cmd: u8) -> &'static str {
+    match cmd {
+        BIND => "bind",
+        UDP_TUN => "udp tunnel",
+        _ => "connect",
+    }
 }
 
 /// A SOCKS5 reply; returns its address. `what` describes the request for errors.

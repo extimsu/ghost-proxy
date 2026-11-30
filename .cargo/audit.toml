@@ -1,0 +1,4 @@
+[advisories]
+# chrono (unmaintained) is in Cargo.lock only as russh-util's wasm32 dependency; it is not
+# built for any target this project ships.
+ignore = ["RUSTSEC-2026-0543"]

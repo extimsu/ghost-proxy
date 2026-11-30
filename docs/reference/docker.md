@@ -20,7 +20,7 @@ Every release tag `vX.Y.Z` publishes:
 | Tags | `0.2.1` (exact), `0.2` (latest patch of 0.2), `latest` (latest release) |
 | Platforms | `linux/amd64`, `linux/arm64` |
 | Base | `scratch`: the static musl binary and nothing else (no shell, no package manager, no CA bundle needed: root CAs are compiled in) |
-| Size | about 2.4 MB |
+| Size | about 6 MB |
 | User | `65534:65534` (nobody) |
 | Entrypoint | `/ghost-proxy` |
 | Default command | `-L :8080` (needs `-e GHOST_AUTH=user:password`) |
@@ -48,7 +48,7 @@ The top-level `Dockerfile` builds an image from the checkout:
 | Property | Value |
 |---|---|
 | Build stage | `rust:1-alpine` with `musl-dev`; `cargo build --release --locked`; the cargo registry and `target/` are BuildKit cache mounts |
-| Build argument | `CARGO_FLAGS`, passed to `cargo build`. `--no-default-features` leaves out TLS (a smaller binary; TLS schemes then refuse to start) |
+| Build argument | `CARGO_FLAGS`, passed to `cargo build`. `--no-default-features` leaves out TLS, HTTP/2, QUIC, KCP, SSH and config files (a binary of about 1.2 MB; nodes that need them then refuse to start); see [Cargo features](schemes.md#cargo-features) |
 | Runtime stage | `scratch`, the same user, entrypoint, command and ports as the release image |
 
 ```sh

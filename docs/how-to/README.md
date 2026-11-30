@@ -11,10 +11,10 @@ Commands use the `ghost-proxy` binary. With Docker Compose, put the same `-L` / 
 | Page | Recipes |
 |---|---|
 | [Security](security.md) | Expose safely, TLS, certificate renewal, mutual TLS, users and password rotation, client address rules, destination rules, `allowLocal`, limits, keeping secrets out of `ps`, reverse proxies and the lockout |
-| [Routing](routing.md) | Encrypted hop to a server, chains, failover, load balancing, tuning `maxFails` / `failTimeout`, split routing with `bypass=`, forward targets with failover |
-| [Forwarding](forwarding.md) | TCP forwards, jump hosts, port ranges, UDP / DNS forwarding, SOCKS5 UDP, remote forwarding for SSH and web servers, remote forwarding over TLS or WebSocket |
-| [Transports](transports.md) | Choosing between `tls`, `ws`, `wss`, `mws`, `mwss`; disguise as a website; nginx; Caddy; CDNs; `path=` and `host=`; working with gost |
-| [Operations](operations.md) | Install, Docker, Compose, systemd, Prometheus alerts, Grafana queries, log searches, restarts, health checks, upgrading from 0.1.0, building from source |
+| [Routing](routing.md) | Encrypted hop to a server, chains, SSH servers as hops, failover, load balancing, tuning `maxFails` / `failTimeout`, split routing with `bypass=`, forward targets with failover |
+| [Forwarding](forwarding.md) | TCP forwards, jump hosts, port ranges, UDP / DNS forwarding, UDP through a chain, SOCKS5 UDP, an `sshd://` server for SSH clients, remote forwarding for SSH and web servers, remote forwarding over TLS or WebSocket |
+| [Transports](transports.md) | Choosing between `tls`, `ws`, `wss`, `mws`, `mwss`, `h2`, `h2c`, `quic`, `kcp`; disguise as a website; nginx; Caddy; CDNs; `path=` and `host=`; HTTP/2; QUIC; KCP; working with gost |
+| [Operations](operations.md) | Install, Docker, Compose, systemd, config files (`-C`), Prometheus alerts, Grafana queries, log searches, restarts, health checks, upgrading from 0.1.0, building from source |
 | [Kubernetes](kubernetes.md) | Deploying with the Helm chart |
 | [Clients](clients.md) | curl, environment variables, git, SSH, apt, pip, npm, Docker, Firefox, Chrome, PAC files, macOS |
 | [Troubleshooting](troubleshooting.md) | Every error message by symptom, with its cause and fix |
@@ -34,6 +34,11 @@ Commands use the `ghost-proxy` binary. With Docker Compose, put the same `-L` / 
 | Send only some sites through the server | [Send only some destinations through the chain](routing.md#send-only-some-destinations-through-the-chain) |
 | Reach SSH on a machine behind NAT | [Expose SSH behind NAT through a server](forwarding.md#expose-ssh-behind-nat-through-a-server-remote-forwarding) |
 | Forward DNS or another UDP service | [Forward a UDP port](forwarding.md#forward-a-udp-port-a-dns-forwarder) |
+| Reach a UDP service behind a server | [Forward UDP through a chain](forwarding.md#forward-udp-through-a-chain) |
+| Use an SSH server as a proxy | [Go through an SSH server](routing.md#go-through-an-ssh-server) |
+| Let people forward ports with `ssh -L` | [Let SSH clients forward ports](forwarding.md#let-ssh-clients-forward-ports-an-sshd-listener) |
+| Tunnel over a lossy link | [Tunnel over QUIC](transports.md#tunnel-over-quic), [over KCP](transports.md#tunnel-over-kcp-on-a-lossy-link) |
+| Keep the configuration in a file | [Keep the configuration in a file](operations.md#keep-the-configuration-in-a-file) |
 | Get alerts when something breaks | [Monitor with Prometheus](operations.md#monitor-with-prometheus) |
 | Run it as a service | [Run it as a systemd service](operations.md#run-it-as-a-systemd-service) |
 | Run it in a cluster | [Kubernetes](kubernetes.md) |

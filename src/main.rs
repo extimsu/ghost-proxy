@@ -14,14 +14,21 @@ macro_rules! log {
 }
 
 mod client;
+#[cfg(feature = "yaml")]
+mod config;
 mod forward;
+mod http2;
+mod kcp;
 mod limits;
 mod metrics;
 mod mux;
 mod node;
+mod quic;
 mod rules;
 mod server;
+mod ssh;
 mod tls;
+mod udp;
 mod ws;
 
 pub use client::*;
@@ -31,6 +38,7 @@ pub use metrics::*;
 pub use node::*;
 pub use rules::*;
 pub use server::*;
+pub use udp::*;
 
 use socket2::{SockRef, TcpKeepalive};
 use std::collections::HashMap;
@@ -49,6 +57,7 @@ use tokio::time::timeout;
 
 const USAGE: &str = "\
 Usage: ghost-proxy -L <listen-node> [-L ...] [-F <chain-node> ...] [-metrics [host]:port]
+       ghost-proxy -C <config.yaml> [-metrics [host]:port]
        ghost-proxy -h | --help | -V | --version
 
 Proxy listeners (auto/http/socks5/https) require credentials: put user:pass@ in
@@ -64,17 +73,29 @@ Listen nodes (-L):
                                                 HTTP proxy over TLS 1.3 (also socks5+tls://)
   tcp://[host]:port/target-host:port            TCP port forwarding; several targets
                                                 (a:1,b:1) fail over / balance (strategy=)
-  udp://[host]:port/target-host:port[?ttl=60s]  UDP port forwarding (no -F)
+  udp://[host]:port/target-host:port[?ttl=60s]  UDP port forwarding; with -F, through a chain
+                                                whose last hop is socks5 (udp=true there)
   rtcp://[host]:port/target-host:port           remote forwarding: the last -F hop (socks5,
                                                 bind=true) listens on port, connections come
                                                 back here and go to target
   tcp://:8000-8010/host:9000-9010               a port range (up to 1024) maps port by port
+  sshd://[user:pass@][host]:port?privateKeyFile=KEY
+                                                SSH server for port forwarding (ssh -L /
+                                                direct-tcpip; no shell); authorizedKeys=FILE
+                                                lets these keys in (user:pass then optional)
 
 Transports (proxy listeners and chain nodes): scheme+transport, e.g. socks5+wss://
   tls                      TLS 1.3 (https:// = http+tls://)
   ws, wss                  WebSocket, plain or over TLS; path=/ws (default), host= (-F only)
   mws, mwss                WebSocket with smux multiplexing: one connection for many tunnels
-  A bare ws:// (wss, mws, mwss) is auto on -L and http on -F, as in gost.
+  h2, h2c                  HTTP/2 streams over one connection, over TLS or cleartext; each
+                           tunnel is a CONNECT, or a GET of path= when it is set
+  quic                     QUIC streams over one UDP connection (TLS 1.3; first hop only)
+  kcp                      KCP over UDP (AES, kcp.key= shared secret), smux streams on one
+                           session (first hop only); kcp.crypt=aes|aes-192|aes-128|none,
+                           kcp.mode=normal|fast|fast2|fast3, kcp.mtu=, kcp.sndwnd=, kcp.rcvwnd=,
+                           kcp.nocomp=true (no snappy compression)
+  A bare ws:// (wss, mws, mwss, h2, h2c, quic, kcp) is auto on -L and http on -F, as in gost.
 
 Listener parameters (?k=v&...):
   authFile=FILE            more users, one \"user password\" per line
@@ -94,6 +115,11 @@ Chain nodes (-F), traversed in order:
   https://[user:pass@]host:port[?caFile=PEM]    TLS hop (also socks5+tls://); without
                                                 caFile the server must have a public CA cert;
                                                 certFile=&keyFile= add a client certificate
+  sshd://user[:pass]@host:port                  any SSH server that allows TCP forwarding;
+                                                privateKeyFile=KEY (passphrase=), and the
+                                                server's key: hostKey=SHA256:... or a public
+                                                key, hostKeyFile= (default ~/.ssh/known_hosts),
+                                                or insecureSkipHostKeyVerify=true
   scheme://[user:pass@]host1:port,host2:port    one hop, several nodes: failover / balancing
 
 Chain node parameters:
@@ -102,6 +128,8 @@ Chain node parameters:
   bypass=RULES                 targets that go around this hop and the ones after it
 
   -metrics [host]:port         Prometheus metrics at http://host:port/metrics
+  -C FILE                      a gost v3 YAML or JSON config: services, chains, hops,
+                               authers, bypasses, admissions, limiters, climiters, metrics
   A -F node without a scheme speaks HTTP.
 
 Examples:
@@ -111,6 +139,7 @@ Examples:
   ghost-proxy -L 'http://:8080?authFile=/etc/ghost/users&bypass=private&limiter.conn.out=5MB'
   ghost-proxy -L :8080 -F 'socks5+tls://u:p@vps1:443,vps2:443?strategy=fifo&bypass=*.lan'
   ghost-proxy -L tcp://:2222/192.168.1.10:22 -F socks5://jump:1080
+  GHOST_AUTH=... ghost-proxy -L :8080 -F 'sshd://me@bastion:22?privateKeyFile=~/.ssh/id_ed25519'
   ghost-proxy -L rtcp://:8022/127.0.0.1:22 -F socks5://u:p@vps:1080   # vps:8022 -> my ssh";
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -235,130 +264,223 @@ fn die(msg: &str) -> ! {
     std::process::exit(2)
 }
 
+/// What to run: listeners with the index of their chain, and the chains, hop by hop. Chain 0
+/// is the -F chain; a config file names its chains.
+pub struct Setup {
+    pub listen: Vec<(Node, usize)>,
+    pub chains: Vec<(String, Vec<Vec<Node>>)>,
+    pub metrics: Option<String>,
+}
+
+fn parse_node(v: &str) -> Node {
+    Node::parse(v).unwrap_or_else(|e| die(&e))
+}
+
+fn check_listener(n: &mut Node, chain: &[Vec<Node>], env_auth: &Option<(String, String)>) {
+    let last_socks5 = chain.last().is_some_and(|h| h.iter().all(|n| n.scheme == "socks5"));
+    let targets_ok = |n: &Node| !n.targets.is_empty() && n.targets.iter().all(|t| split_host_port(t).is_some());
+    if n.transport != Transport::Tcp && !["auto", "http", "socks5"].contains(&n.scheme.as_str()) {
+        die(&format!("{}://: transports carry http, socks5 or auto only", n.name()));
+    }
+    let mut allowed: Vec<&str> = match (n.scheme.as_str(), n.tls) {
+        ("auto", true) if n.transport == Transport::Tcp => {
+            die("auto mode cannot use TLS: use https://, socks5+tls:// or wss://")
+        }
+        ("sshd", true) => die("sshd:// runs on TCP: no TLS or other transport"),
+        ("auto" | "http" | "socks5" | "sshd", _) => {
+            let keys_only = n.scheme == "sshd" && n.keys.contains(&"authorizedKeys");
+            if n.users.is_empty() {
+                n.users.extend(env_auth.iter().cloned());
+                n.refresh_tokens();
+            }
+            if n.users.is_empty() && !keys_only {
+                die(&format!(
+                    "{}://{} has no credentials: add user:pass@, authFile= or set GHOST_AUTH",
+                    n.name(),
+                    n.addr
+                ));
+            }
+            for (i, (u, p)) in n.users.iter().enumerate() {
+                if u.is_empty() || u.len() > 255 {
+                    die("username must be 1-255 bytes");
+                }
+                if p.len() < MIN_PASSWORD || p.len() > 255 {
+                    die(&format!("password must be {MIN_PASSWORD}-255 bytes (user {u:?})"));
+                }
+                if n.users[..i].iter().any(|(other, _)| other == u) {
+                    die(&format!("user {u:?} is listed twice"));
+                }
+            }
+            PROXY_PARAMS.to_vec()
+        }
+        ("tcp", false) if targets_ok(n) => FORWARD_PARAMS.to_vec(),
+        ("udp", false) if targets_ok(n) => UDP_PARAMS.to_vec(),
+        ("rtcp", false) if targets_ok(n) && n.targets.len() == 1 => vec![],
+        ("rtcp", false) if n.targets.len() > 1 => die("rtcp:// takes a single /host:port target"),
+        ("tcp" | "udp" | "rtcp", false) => die(&format!("{}:// listener needs a /host:port target", n.name())),
+        _ => die(&format!("unsupported listener scheme {}", n.name())),
+    };
+    if n.scheme == "auto" || n.scheme == "socks5" {
+        allowed.extend(SOCKS_PARAMS);
+    }
+    if matches!(n.transport, Transport::Ws | Transport::Mws | Transport::H2) {
+        allowed.push("path");
+    }
+    if n.transport == Transport::Kcp {
+        allowed.extend(KCP_PARAMS);
+    }
+    if n.scheme == "sshd" {
+        allowed.extend(["privateKeyFile", "passphrase", "authorizedKeys"]);
+    }
+    check_params(n, &allowed, &format!("{}:// listeners", n.name()));
+    // through a chain, UDP goes in gost's UDP-over-TCP tunnel to a SOCKS5 last hop
+    if (n.scheme == "udp" || n.udp) && !chain.is_empty() && !last_socks5 {
+        die("UDP goes through a -F chain only if its last hop is socks5:// (with udp=true on that server)");
+    }
+    if n.scheme == "rtcp" && !last_socks5 {
+        die("rtcp:// needs a -F chain whose last hop is socks5:// (with bind=true on that server)");
+    }
+    if n.tls {
+        tls::setup_server(n).unwrap_or_else(|e| die(&e));
+    }
+    if n.scheme == "sshd" {
+        ssh::setup(n, true).unwrap_or_else(|e| die(&e));
+    }
+}
+
+fn check_chain_node(n: &mut Node) {
+    if n.ports.is_some() || n.target.is_some() {
+        die("chain nodes take no port range or /target");
+    }
+    if n.scheme == "auto" {
+        n.scheme = "http".into(); // as gost: a chain node without a protocol speaks HTTP
+    }
+    if !["http", "socks5", "sshd"].contains(&n.scheme.as_str()) {
+        die(&format!("unsupported chain scheme {}", n.name()));
+    }
+    if n.scheme == "sshd" && (n.tls || n.transport != Transport::Tcp) {
+        die("sshd:// runs on TCP: no TLS or other transport");
+    }
+    let mut allowed = CHAIN_PARAMS.to_vec();
+    if matches!(n.transport, Transport::Ws | Transport::Mws | Transport::H2) {
+        allowed.extend(["path", "host"]);
+    }
+    if n.transport == Transport::Kcp {
+        allowed.extend(KCP_PARAMS);
+    }
+    if n.scheme == "sshd" {
+        allowed.extend([
+            "privateKeyFile",
+            "passphrase",
+            "hostKey",
+            "hostKeyFile",
+            "insecureSkipHostKeyVerify",
+        ]);
+    }
+    check_params(n, &allowed, "chain nodes");
+    if n.tls {
+        tls::setup_client(n).unwrap_or_else(|e| die(&e));
+    }
+    if n.scheme == "sshd" {
+        ssh::setup(n, false).unwrap_or_else(|e| die(&e));
+    }
+}
+
 #[tokio::main]
 async fn main() {
-    let (mut listen, mut chain) = (Vec::new(), Vec::new());
-    let mut metrics_addr = None;
+    let mut s = Setup {
+        listen: Vec::new(),
+        chains: vec![(String::new(), Vec::new())],
+        metrics: None,
+    };
+    let mut config = None;
     let mut args = env::args().skip(1);
     while let Some(flag) = args.next() {
-        let list = match flag.as_str() {
-            "-L" => &mut listen,
-            "-F" => &mut chain,
-            "-metrics" | "--metrics" => {
-                metrics_addr = Some(args.next().unwrap_or_else(|| die(&format!("{flag} needs a value"))));
-                continue;
-            }
+        let mut value = || args.next().unwrap_or_else(|| die(&format!("{flag} needs a value")));
+        match flag.as_str() {
             "-h" | "--help" => return println!("{USAGE}"),
             "-V" | "--version" => return println!("ghost-proxy {}", env!("CARGO_PKG_VERSION")),
+            "-L" => s.listen.push((parse_node(&value()), 0)),
+            "-F" => s.chains[0].1.push(vec![parse_node(&value())]),
+            "-C" => config = Some(value()),
+            "-metrics" | "--metrics" => s.metrics = Some(value()),
             f => die(&format!("unknown flag {f}")),
-        };
-        let v = args.next().unwrap_or_else(|| die(&format!("{flag} needs a value")));
-        list.push(Node::parse(&v).unwrap_or_else(|e| die(&e)));
+        }
     }
-    if listen.is_empty() {
-        die("at least one -L is required");
+    if let Some(path) = config {
+        if !s.listen.is_empty() || !s.chains[0].1.is_empty() {
+            die("-C cannot be combined with -L or -F");
+        }
+        let metrics = s.metrics.take();
+        s = load_config(&path);
+        s.metrics = metrics.or(s.metrics);
+    }
+    if s.listen.is_empty() {
+        die("at least one -L is required (or -C with a config file)");
     }
     let env_auth = env::var("GHOST_AUTH").ok().map(|a| match a.split_once(':') {
         Some((u, p)) => (u.to_string(), p.to_string()),
         None => die("GHOST_AUTH must be user:pass"),
     });
-    let mut expanded = Vec::new();
-    for n in listen {
+    for n in s.chains.iter_mut().flat_map(|(_, c)| c.iter_mut().flatten()) {
+        check_chain_node(n);
+    }
+    // QUIC and KCP need UDP to their node, which the TCP tunnel through earlier hops is not
+    if s.chains.iter().any(|(_, c)| {
+        c.iter()
+            .skip(1)
+            .flatten()
+            .any(|n| matches!(n.transport, Transport::Quic | Transport::Kcp))
+    }) {
+        die("a quic or kcp chain node must be in the first hop");
+    }
+    let mut listen = Vec::new();
+    for (n, c) in s.listen {
         if n.addrs.len() > 1 {
             die("only -F chain nodes take several addresses (a:1,b:2)");
         }
-        expanded.extend(n.expand().unwrap_or_else(|e| die(&e)));
+        listen.extend(n.expand().unwrap_or_else(|e| die(&e)).into_iter().map(|n| (n, c)));
     }
-    let mut listen = expanded;
-    let targets_ok = |n: &Node| !n.targets.is_empty() && n.targets.iter().all(|t| split_host_port(t).is_some());
-    for n in &mut listen {
-        if n.transport != Transport::Tcp && !["auto", "http", "socks5"].contains(&n.scheme.as_str()) {
-            die(&format!(
-                "{}://: WebSocket transports carry http, socks5 or auto only",
-                n.name()
-            ));
-        }
-        let mut allowed: Vec<&str> = match (n.scheme.as_str(), n.tls) {
-            ("auto", true) if n.transport == Transport::Tcp => {
-                die("auto mode cannot use TLS: use https://, socks5+tls:// or wss://")
-            }
-            ("auto" | "http" | "socks5", _) => {
-                if n.users.is_empty() {
-                    n.users.extend(env_auth.clone());
-                    n.refresh_tokens();
-                }
-                if n.users.is_empty() {
-                    die(&format!(
-                        "{}://{} has no credentials: add user:pass@, authFile= or set GHOST_AUTH",
-                        n.name(),
-                        n.addr
-                    ));
-                }
-                for (i, (u, p)) in n.users.iter().enumerate() {
-                    if u.is_empty() || u.len() > 255 {
-                        die("username must be 1-255 bytes");
-                    }
-                    if p.len() < MIN_PASSWORD || p.len() > 255 {
-                        die(&format!("password must be {MIN_PASSWORD}-255 bytes (user {u:?})"));
-                    }
-                    if n.users[..i].iter().any(|(other, _)| other == u) {
-                        die(&format!("user {u:?} is listed twice"));
-                    }
-                }
-                PROXY_PARAMS.to_vec()
-            }
-            ("tcp", false) if targets_ok(n) => FORWARD_PARAMS.to_vec(),
-            ("udp", false) if targets_ok(n) => UDP_PARAMS.to_vec(),
-            ("rtcp", false) if targets_ok(n) && n.targets.len() == 1 => vec![],
-            ("rtcp", false) if n.targets.len() > 1 => die("rtcp:// takes a single /host:port target"),
-            ("tcp" | "udp" | "rtcp", false) => die(&format!("{}:// listener needs a /host:port target", n.name())),
-            _ => die(&format!("unsupported listener scheme {}", n.name())),
-        };
-        if n.scheme == "auto" || n.scheme == "socks5" {
-            allowed.extend(SOCKS_PARAMS);
-        }
-        if n.transport != Transport::Tcp {
-            allowed.push("path");
-        }
-        check_params(n, &allowed, &format!("{}:// listeners", n.name()));
-        // UDP is relayed directly; gost's UDP over a TCP chain is not implemented
-        if !chain.is_empty() && (n.scheme == "udp" || n.udp) {
-            die("udp:// and udp=true relay directly and cannot be used with -F");
-        }
-        if n.scheme == "rtcp" && chain.last().is_none_or(|h: &Node| h.scheme != "socks5") {
-            die("rtcp:// needs a -F chain whose last hop is socks5:// (with bind=true on that server)");
-        }
-        if n.tls {
-            tls::setup_server(n).unwrap_or_else(|e| die(&e));
-        }
-    }
-    for n in &mut chain {
-        if n.ports.is_some() || n.target.is_some() {
-            die("chain nodes take no port range or /target");
-        }
-        if n.scheme == "auto" {
-            n.scheme = "http".into(); // as gost: a chain node without a protocol speaks HTTP
-        }
-        if !["http", "socks5"].contains(&n.scheme.as_str()) {
-            die(&format!("unsupported chain scheme {}", n.name()));
-        }
-        let mut allowed = CHAIN_PARAMS.to_vec();
-        if n.transport != Transport::Tcp {
-            allowed.extend(["path", "host"]);
-        }
-        check_params(n, &allowed, "chain nodes");
-        if n.tls {
-            tls::setup_client(n).unwrap_or_else(|e| die(&e));
-        }
+    for (n, c) in &mut listen {
+        check_listener(n, &s.chains[*c].1, &env_auth);
     }
 
-    let chain: Arc<Vec<Hop>> = Arc::new(chain.into_iter().map(Hop::new).collect());
+    let chains: Vec<(String, Arc<Vec<Hop>>)> = s
+        .chains
+        .into_iter()
+        .map(|(name, c)| (name, Arc::new(c.into_iter().map(Hop::group).collect())))
+        .collect();
     let mut listeners = Vec::new();
-    for mut node in listen {
+    for (mut node, c) in listen {
+        let chain = chains[c].1.clone();
         if node.scheme == "rtcp" {
             let node = Arc::new(node);
             listeners.push(node.clone());
-            tokio::spawn(rtcp_serve(node, chain.clone()));
+            tokio::spawn(rtcp_serve(node, chain));
+            continue;
+        }
+        if node.transport == Transport::Quic {
+            let ep = quic::listen(&node).unwrap_or_else(|e| die(&format!("bind {}: {e}", node.addr)));
+            if let Ok(a) = ep.local_addr() {
+                node.addr = a.to_string();
+            }
+            log!("listening {}://{} (udp)", node.name(), node.addr);
+            let node = Arc::new(node);
+            listeners.push(node.clone());
+            tokio::spawn(quic::serve(ep, node, chain));
+            continue;
+        }
+        if node.transport == Transport::Kcp {
+            let l = UdpSocket::bind(&node.addr)
+                .await
+                .unwrap_or_else(|e| die(&format!("bind {}: {e}", node.addr)));
+            if let Ok(a) = l.local_addr() {
+                node.addr = a.to_string();
+            }
+            log!("listening {}://{} (udp)", node.name(), node.addr);
+            let node = Arc::new(node);
+            listeners.push(node.clone());
+            tokio::spawn(kcp::serve(l, node, chain));
             continue;
         }
         if node.scheme == "udp" {
@@ -371,7 +493,7 @@ async fn main() {
             log!("listening udp://{}", node.addr);
             let node = Arc::new(node);
             listeners.push(node.clone());
-            tokio::spawn(udp_serve(l, node));
+            tokio::spawn(udp_serve(l, node, chain));
             continue;
         }
         let l = TcpListener::bind(&node.addr)
@@ -384,9 +506,9 @@ async fn main() {
         log!("listening {}://{}", node.name(), node.addr);
         let node = Arc::new(node);
         listeners.push(node.clone());
-        tokio::spawn(serve(l, node, chain.clone()));
+        tokio::spawn(serve(l, node, chain));
     }
-    if let Some(addr) = metrics_addr {
+    if let Some(addr) = s.metrics {
         let addr = if addr.starts_with(':') {
             format!("0.0.0.0{addr}")
         } else {
@@ -399,7 +521,7 @@ async fn main() {
             "metrics http://{}/metrics",
             l.local_addr().map_or(addr, |a| a.to_string())
         );
-        tokio::spawn(serve_metrics(l, Arc::new(listeners), chain));
+        tokio::spawn(serve_metrics(l, Arc::new(listeners), Arc::new(chains)));
     }
 
     // PID 1 in a container ignores SIGTERM unless handled.
@@ -408,6 +530,16 @@ async fn main() {
         _ = tokio::signal::ctrl_c() => {}
         _ = term.recv() => {}
     }
+}
+
+#[cfg(feature = "yaml")]
+fn load_config(path: &str) -> Setup {
+    config::load(path).unwrap_or_else(|e| die(&format!("{path}: {e}")))
+}
+
+#[cfg(not(feature = "yaml"))]
+fn load_config(_: &str) -> Setup {
+    die("this build has no config file support (built without the yaml feature)")
 }
 
 #[cfg(test)]

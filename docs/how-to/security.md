@@ -292,8 +292,10 @@ ghost-proxy -L 'http://:8080?limiter.out=50MB&limiter.in=10MB&limiter.conn.out=5
 - Connections over `climiter` are closed at once, so clients can retry. They count in
   `ghost_listener_dropped_total`.
 - On a port range, the limits are shared by all ports of the range.
-- On `mws`/`mwss` listeners, `climiter` counts TCP connections, not the streams inside them.
-- UDP (SOCKS5 UDP ASSOCIATE, `udp://`) is not rate limited.
+- On `mws`/`mwss` and `h2`/`h2c` listeners, `climiter` counts TCP connections, not the streams
+  inside them; on `quic` and `kcp`, QUIC connections and KCP sessions; on `sshd://`, SSH
+  connections, not their channels.
+- UDP (SOCKS5 UDP ASSOCIATE, UDP tunnels, `udp://`) is not rate limited.
 
 Whatever the parameters, the process accepts at most 4096 connections, and at most 128 unfinished
 handshakes per client address. See [Limits](../reference/limits.md).

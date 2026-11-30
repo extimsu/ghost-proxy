@@ -3,23 +3,25 @@
 This page follows a connection through the program, from the `accept()` that receives it to the
 last byte copied. It explains the limits you meet in the [reference](../reference/limits.md):
 what each one protects, and why it sits where it does. The source is small enough to read in an
-afternoon (about 3,400 lines without tests), and this page names the files as it goes.
+afternoon (about 5,800 lines without tests), and this page names the files as it goes.
 
 ## The shape of the program
 
 Ghost-Proxy is one process with one Tokio runtime: a thread pool, by default one thread per CPU
 core, that runs thousands of small tasks. Each listener, each connection and each background job
-(a UDP session, a smux session's reader and writer, an `rtcp://` waiter) is its own task. An idle
+(a UDP session, a smux session's reader and writer, an HTTP/2 or SSH connection, a KCP session,
+an `rtcp://` waiter) is its own task. An idle
 connection is a few kilobytes of task state plus its buffers, not a thread.
 
 `main.rs` does everything that can fail before any traffic flows:
 
-1. Parse every `-L` and `-F` URL (`node.rs`). Typos, unknown parameters and parameters that would
-   be silently ignored where you put them are errors.
+1. Parse every `-L` and `-F` URL (`node.rs`), or turn every service and chain node of a `-C`
+   config file into the URL it stands for (`config.rs`). Typos, unknown parameters and keys, and
+   parameters that would be silently ignored where you put them are errors.
 2. Expand port ranges into one listener per port.
-3. Check the combinations: every proxy listener has credentials, passwords are long enough,
-   `udp://` is not used with a chain, `rtcp://` has a SOCKS5 last hop, and so on.
-4. Load certificates, keys, users files and rule files.
+3. Check the combinations: every proxy listener has credentials, passwords are long enough, UDP
+   and `rtcp://` have a SOCKS5 last hop, `quic` and `kcp` nodes are in the first hop, and so on.
+4. Load certificates, SSH keys, users files and rule files.
 5. Bind every socket. A port that is already in use stops the program here.
 
 Only then are the listener tasks started. A configuration mistake therefore never shows up as a
@@ -43,7 +45,7 @@ changes after startup. The shared, mutable state is short and all in memory:
 | `FAILS` | `limits.rs` | wrong-password counts per client, for the lockout |
 | `BINDS` | `server.rs` | ports opened by SOCKS5 BIND, shared by the requests for the same port |
 | per listener | `metrics.rs` | counters for the metrics; a semaphore for `climiter=`; token buckets for `limiter.*` |
-| per chain node | `client.rs`, `mux.rs` | recent failures (for failover); the shared smux session of an `mws` node |
+| per chain node | `client.rs`, `mux.rs`, `http2.rs`, `quic.rs`, `ssh.rs` | recent failures (for failover); the shared connection of an `mws`, `kcp`, `h2`, `quic` or `sshd` node |
 
 Nothing is written to disk. A restart forgets lockouts, failover state and counters. Two replicas
 behind a load balancer share none of it, so each has its own lockout table and its own idea of
@@ -128,7 +130,14 @@ step. When it passes, the connection is closed and logged as `handshake timed ou
 An `mws`/`mwss` listener is different after the WebSocket step: the connection becomes an smux
 session, and every stream inside it goes through the rest of the steps as a client of its own,
 with its own `CONNS` permit, handshake slot and 30-second deadline. See
-[WebSocket and multiplexing](websocket-and-mux.md).
+[WebSocket and multiplexing](websocket-and-mux.md). `h2` and `h2c` listeners do the same with
+HTTP/2 streams (`http2.rs`).
+
+Three listeners have accept loops of their own. `quic` (`quic.rs`) and `kcp` (`kcp.rs`) run on UDP:
+the admission, lockout and `climiter=` checks apply to each new QUIC connection or KCP session,
+and every stream inside goes through the steps above. An `sshd://` listener (`ssh.rs`) runs an
+SSH server on the accepted connection; the login replaces the proxy handshake, and each
+`direct-tcpip` channel is dialled and relayed like a proxy tunnel.
 
 ### The relay
 
@@ -189,7 +198,10 @@ Ghost-Proxy ──TCP──▶ A                                     (1) a conne
             ──"connect me to example.com:443"──▶ B ──TCP──▶ example.com   (3)
 ```
 
-1. Ghost-Proxy opens one TCP connection to **A**, and adds A's transport: TLS, WebSocket, smux.
+1. Ghost-Proxy opens one TCP connection to **A**, and adds A's transport: TLS, WebSocket, smux,
+   HTTP/2. (For a `quic` or `kcp` first hop, it opens a stream on the node's UDP connection
+   instead; for an `sshd` hop, a `direct-tcpip` channel on its SSH connection takes the place of
+   the request in step 2.)
 2. Over that connection it asks A, in A's protocol (HTTP `CONNECT` or SOCKS5), to connect to
    **B**. From then on, bytes written to the socket arrive at B.
 3. Over the same socket it adds B's transport, and asks B to connect to the destination.
@@ -226,27 +238,35 @@ Before anything is forwarded, the request head must be clean: no bare CR, no NUL
 characters, no folded header lines, and no more than 16 KiB in total. A malformed head is
 answered `400`, an oversized or truncated one is closed, and neither reaches the server.
 
-## Why only four dependencies
+## Why so few dependencies
 
-Ghost-Proxy depends on `tokio` (the async runtime), `socket2` (socket options such as keepalive
-and `TCP_USER_TIMEOUT`), and, for the default `tls` feature, `tokio-rustls` with the `ring`
-crypto backend and `webpki-roots` (the public certificate authorities). Everything else is
-written in the project: HTTP and SOCKS5, the WebSocket protocol including its SHA-1 handshake
-hash and Base64, the smux multiplexer, the rule matcher, the metrics endpoint.
+The core of Ghost-Proxy depends on `tokio` (the async runtime), `socket2` (socket options such as
+keepalive and `TCP_USER_TIMEOUT`), and, for the `tls` feature, `tokio-rustls` with the `ring`
+crypto backend and `webpki-roots` (the public certificate authorities). Everything else in the
+core is written in the project: HTTP and SOCKS5, the WebSocket protocol including its SHA-1
+handshake hash and Base64, the smux multiplexer, the rule matcher, the metrics endpoint.
+
+The newer transports are protocols too large to write by hand safely, so each is a cargo feature
+with well-known libraries behind it: `h2` (the `h2` crate), `quic` (`quinn`), `kcp` (`kcp`, `aes`,
+`ring` and `snap`; the kcp-go packet format and snappy framing are written here), `ssh` (`russh`)
+and `yaml` (`yaml-rust2`). All are on by default; a build with `--no-default-features` has none
+of them.
 
 That was a choice, not an accident:
 
 - **Less to trust.** A proxy sits on the network edge and handles passwords. Every dependency is
-  code that runs there, and an update to any of them can change it. Four is few enough to review.
-- **Small and static.** The binary is about 2 MB, built against musl with no dynamic libraries,
-  and the release image is that binary on an empty (`scratch`) base, with no shell to break into.
+  code that runs there, and an update to any of them can change it. The core's four are few
+  enough to review, and the features can be left out where they are not needed.
+- **Small and static.** The binary is about 6 MB with every feature and about 1.2 MB without,
+  built against musl with no dynamic libraries, and the release image is that binary on an empty
+  (`scratch`) base, with no shell to break into.
 - **Fast to build and audit.** `cargo audit` has little to check, and builds take seconds.
 
 The parts written by hand are the parts that are easy to get exactly right in a few hundred
 lines, and they are covered by unit tests, end-to-end tests of the binary, mutation testing, and
 interoperability tests against go-gost. The parts that are not, such as TLS and its cryptography,
-are left to well-reviewed libraries. Build with `--no-default-features` to drop TLS and keep only
-`tokio` and `socket2`.
+are left to well-reviewed libraries. Build with `--no-default-features` to drop TLS and every other
+feature and keep only `tokio` and `socket2`.
 
 ## Further reading
 
