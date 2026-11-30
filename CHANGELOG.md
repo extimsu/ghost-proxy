@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-11-30
+
 ### Changed
 
 - Log lines go to stderr in a single write. `eprintln!` wrote each piece of a line separately
@@ -15,7 +17,8 @@ All notable changes to this project are documented here. The format follows
 ### Added
 
 - `bench/`: a reproducible load test (connection rate, request/response, bulk throughput,
-  idle memory) against go-gost, for plain HTTP/SOCKS5 and tls/wss/mwss chains.
+  idle memory) against go-gost, for plain HTTP/SOCKS5 and tls/wss/mwss chains, with the results
+  of a run and a chart of them in the README.
 
 ## [0.2.0] - 2026-11-29
 
@@ -114,6 +117,7 @@ First release.
 - TCP keepalive (plus `TCP_USER_TIMEOUT` on Linux) closes connections to vanished peers.
 - The container runs as `nobody` on a read-only root filesystem with all capabilities dropped.
 
-[Unreleased]: https://github.com/extimsu/ghost-proxy/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/extimsu/ghost-proxy/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/extimsu/ghost-proxy/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/extimsu/ghost-proxy/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/extimsu/ghost-proxy/releases/tag/v0.1.0

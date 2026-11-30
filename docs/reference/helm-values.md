@@ -1,11 +1,11 @@
 # Reference: Helm chart values
 
-Every value of the `ghost-proxy` chart (chart version 0.2.0, app version 0.2.0). The defaults are in
+Every value of the `ghost-proxy` chart (chart version 0.2.1, app version 0.2.1). The defaults are in
 [`charts/ghost-proxy/values.yaml`](../../charts/ghost-proxy/values.yaml); how to use them is in
 [How to run ghost-proxy on Kubernetes](../how-to/kubernetes.md).
 
 ```sh
-helm show values oci://ghcr.io/extimsu/charts/ghost-proxy --version 0.2.0
+helm show values oci://ghcr.io/extimsu/charts/ghost-proxy --version 0.2.1
 ```
 
 - [Chart facts](#chart-facts)

@@ -5,8 +5,8 @@ description: >-
   (a Rust port of the core of go-gost).
 type: application
 # The chart version follows the application version; the release workflow checks that they match.
-version: 0.2.0
-appVersion: "0.2.0"
+version: 0.2.1
+appVersion: "0.2.1"
 kubeVersion: ">=1.25.0-0"
 home: https://github.com/extimsu/ghost-proxy
 sources:

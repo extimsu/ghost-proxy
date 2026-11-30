@@ -182,7 +182,7 @@ curl -s 127.0.0.1:9100/metrics | grep -v '^#'
 ```
 
 ```
-ghost_build_info{version="0.2.0"} 1
+ghost_build_info{version="0.2.1"} 1
 ghost_listener_connections_total{listener="http://0.0.0.0:8080"} 7
 ghost_listener_connections_active{listener="http://0.0.0.0:8080"} 0
 ghost_listener_handshake_errors_total{listener="http://0.0.0.0:8080"} 7

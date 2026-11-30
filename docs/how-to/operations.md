@@ -24,7 +24,7 @@ Static binaries for Linux (x86_64, aarch64, musl) and macOS (x86_64, arm64) are 
 [releases page](https://github.com/extimsu/ghost-proxy/releases):
 
 ```sh
-v=v0.2.0 t=x86_64-unknown-linux-musl   # or aarch64-unknown-linux-musl, aarch64-apple-darwin, x86_64-apple-darwin
+v=v0.2.1 t=x86_64-unknown-linux-musl   # or aarch64-unknown-linux-musl, aarch64-apple-darwin, x86_64-apple-darwin
 curl -LO "https://github.com/extimsu/ghost-proxy/releases/download/$v/ghost-proxy-$v-$t.tar.gz"
 gh attestation verify "ghost-proxy-$v-$t.tar.gz" -R extimsu/ghost-proxy   # optional: build provenance
 tar xzf "ghost-proxy-$v-$t.tar.gz"
@@ -38,7 +38,7 @@ dependencies.
 ## Run it with Docker
 
 The image `ghcr.io/extimsu/ghost-proxy` (linux/amd64, linux/arm64) is the static binary on an
-empty base, running as user 65534. Tags: `0.2.0`, `0.2`, `latest`. Pin `0.2.0` or `0.2` in
+empty base, running as user 65534. Tags: `0.2.1`, `0.2`, `latest`. Pin `0.2.1` or `0.2` in
 production.
 
 ```sh
@@ -46,7 +46,7 @@ export GHOST_AUTH="alice:$(openssl rand -hex 16)"
 docker run -d --name ghost-proxy --restart unless-stopped \
   --read-only --cap-drop ALL --security-opt no-new-privileges \
   -e GHOST_AUTH -p 8443:8443 -v "$PWD/tls:/tls:ro" \
-  ghcr.io/extimsu/ghost-proxy:0.2.0 \
+  ghcr.io/extimsu/ghost-proxy:0.2.1 \
   -L 'https://:8443?certFile=/tls/cert.pem&keyFile=/tls/key.pem'
 docker logs -f ghost-proxy
 ```
@@ -65,7 +65,7 @@ capabilities, `no-new-privileges`, and `GHOST_AUTH` from `.env`. A typical serve
 ```yaml
 services:
   ghost-proxy:
-    image: ghcr.io/extimsu/ghost-proxy:0.2.0
+    image: ghcr.io/extimsu/ghost-proxy:0.2.1
     restart: unless-stopped
     environment:
       GHOST_AUTH: ${GHOST_AUTH:?set GHOST_AUTH=user:password in .env}
@@ -334,7 +334,7 @@ lockout and limits apply to the balancer
    | A `-F` node without a scheme speaks HTTP instead of being an error | Nothing |
    | Connections that close without sending anything are no longer logged as errors | Nothing |
 
-2. Replace the binary or change the image tag to `0.2.0`, and restart.
+2. Replace the binary or change the image tag to `0.2.1`, and restart.
 3. Check the log for `error:` at startup and for `listening` lines.
 
 0.2.0 accepts every 0.1.0 command line that did not depend on the points above.
