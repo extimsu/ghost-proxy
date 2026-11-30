@@ -29,6 +29,15 @@ A small, fast HTTP and SOCKS5 proxy, TLS proxy and TCP tunnel written in Rust. I
 - **Kubernetes:** a Helm chart with generated credentials, cert-manager TLS, Prometheus Operator
   monitors and alerts, network policies and `helm test`
 
+## Performance
+
+On 4 CPU cores ghost-proxy opens about 32,000 tunnels a second, relays over 500,000 small requests
+a second, and moves 7.8 GiB/s through a single tunnel. An idle tunnel costs about 50 KB.
+
+[![ghost-proxy load test results](bench/chart.svg)](bench/README.md)
+
+Method, all numbers and raw data: [bench/README.md](bench/README.md).
+
 ## Install
 
 **Prebuilt binary** (Linux x86_64/aarch64 static musl, macOS x86_64/arm64) from
@@ -91,6 +100,7 @@ cargo test                 # add --no-default-features to test the build without
 cargo build --release      # binary at target/release/ghost-proxy
 cargo build --release --no-default-features   # same, without TLS: ~0.6 MB instead of ~1.8 MB
 GHOST_AUTH=me:a-long-password ./target/release/ghost-proxy -L :8080
+bench/run.sh               # load tests in Docker; results in bench/README.md
 ```
 
 ## Status

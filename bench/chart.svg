@@ -1,0 +1,82 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="908" height="510" viewBox="0 0 908 510" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
+<style>
+  text { fill: #1f2328; font-size: 13px; }
+  .t { font-size: 20px; font-weight: 600; }
+  .h { font-size: 14px; font-weight: 600; }
+  .v, .f { fill: #59636e; font-size: 12px; }
+  .v { font-weight: 600; fill: #1f2328; }
+  .bg { fill: #ffffff; stroke: #d1d9e0; }
+  .p { fill: #f6f8fa; }
+  .b0 { fill: #0e8a7a; } .b1 { fill: #2f6fd6; } .b2 { fill: #8250df; } .b3 { fill: #bf5a1d; }
+  @media (prefers-color-scheme: dark) {
+    text, .v { fill: #e6edf3; }
+    .f { fill: #9198a1; }
+    .bg { fill: #0d1117; stroke: #3d444d; }
+    .p { fill: #151b23; }
+    .b0 { fill: #2fbfa8; } .b1 { fill: #4f8ff7; } .b2 { fill: #a371f7; } .b3 { fill: #f0883e; }
+  }
+</style>
+<rect class="bg" x="0.5" y="0.5" width="907" height="509" rx="10"/>
+<g transform="translate(24 24)">
+<text class="t" x="0" y="24">ghost-proxy on 4 CPU cores</text>
+<text class="f" x="0" y="50">The client talks HTTP to a local ghost-proxy, which chains to a remote one over each transport. Plain: one proxy.</text>
+<rect class="p" x="0" y="74" width="418" height="156" rx="8"/>
+<text class="h" x="16" y="98">New tunnels per second</text>
+<text x="128" y="125" text-anchor="end">plain HTTP</text>
+<rect class="b0" x="138" y="112" width="212.0" height="18" rx="4"/>
+<text class="v" x="356.0" y="125">32k</text>
+<text x="128" y="153" text-anchor="end">TLS</text>
+<rect class="b1" x="138" y="140" width="86.2" height="18" rx="4"/>
+<text class="v" x="230.2" y="153">13k</text>
+<text x="128" y="181" text-anchor="end">WebSocket (wss)</text>
+<rect class="b2" x="138" y="168" width="77.2" height="18" rx="4"/>
+<text class="v" x="221.2" y="181">12k</text>
+<text x="128" y="209" text-anchor="end">multiplexed (mwss)</text>
+<rect class="b3" x="138" y="196" width="177.8" height="18" rx="4"/>
+<text class="v" x="321.8" y="209">27k</text>
+<rect class="p" x="442" y="74" width="418" height="156" rx="8"/>
+<text class="h" x="458" y="98">Small requests per second</text>
+<text x="570" y="125" text-anchor="end">plain HTTP</text>
+<rect class="b0" x="580" y="112" width="212.0" height="18" rx="4"/>
+<text class="v" x="798.0" y="125">516k</text>
+<text x="570" y="153" text-anchor="end">TLS</text>
+<rect class="b1" x="580" y="140" width="86.2" height="18" rx="4"/>
+<text class="v" x="672.2" y="153">210k</text>
+<text x="570" y="181" text-anchor="end">WebSocket (wss)</text>
+<rect class="b2" x="580" y="168" width="96.1" height="18" rx="4"/>
+<text class="v" x="682.1" y="181">234k</text>
+<text x="570" y="209" text-anchor="end">multiplexed (mwss)</text>
+<rect class="b3" x="580" y="196" width="87.1" height="18" rx="4"/>
+<text class="v" x="673.1" y="209">212k</text>
+<rect class="p" x="0" y="246" width="418" height="156" rx="8"/>
+<text class="h" x="16" y="270">Download, 1 tunnel</text>
+<text x="128" y="297" text-anchor="end">plain HTTP</text>
+<rect class="b0" x="138" y="284" width="212.0" height="18" rx="4"/>
+<text class="v" x="356.0" y="297">7.8 GiB/s</text>
+<text x="128" y="325" text-anchor="end">TLS</text>
+<rect class="b1" x="138" y="312" width="63.0" height="18" rx="4"/>
+<text class="v" x="207.0" y="325">2.3 GiB/s</text>
+<text x="128" y="353" text-anchor="end">WebSocket (wss)</text>
+<rect class="b2" x="138" y="340" width="60.9" height="18" rx="4"/>
+<text class="v" x="204.9" y="353">2.2 GiB/s</text>
+<text x="128" y="381" text-anchor="end">multiplexed (mwss)</text>
+<rect class="b3" x="138" y="368" width="38.0" height="18" rx="4"/>
+<text class="v" x="182.0" y="381">1.4 GiB/s</text>
+<rect class="p" x="442" y="246" width="418" height="156" rx="8"/>
+<text class="h" x="458" y="270">Download, 8 tunnels</text>
+<text x="570" y="297" text-anchor="end">plain HTTP</text>
+<rect class="b0" x="580" y="284" width="212.0" height="18" rx="4"/>
+<text class="v" x="798.0" y="297">21.1 GiB/s</text>
+<text x="570" y="325" text-anchor="end">TLS</text>
+<rect class="b1" x="580" y="312" width="52.0" height="18" rx="4"/>
+<text class="v" x="638.0" y="325">5.2 GiB/s</text>
+<text x="570" y="353" text-anchor="end">WebSocket (wss)</text>
+<rect class="b2" x="580" y="340" width="46.9" height="18" rx="4"/>
+<text class="v" x="632.9" y="353">4.7 GiB/s</text>
+<text x="570" y="381" text-anchor="end">multiplexed (mwss)</text>
+<rect class="b3" x="580" y="368" width="15.4" height="18" rx="4"/>
+<text class="v" x="601.4" y="381">1.5 GiB/s</text>
+<text x="0" y="432"><tspan class="h">Memory:</tspan> 4,000 idle tunnels in 205 MB, about 52 KB each. TLS and WebSocket proxies peak under 20 MB.</text>
+<text class="f" x="0" y="454">16-CPU Linux VM, loopback, 10 s per test, ghost-proxy 0.2.1. Method and raw data: bench/README.md</text>
+</g>
+</svg>
