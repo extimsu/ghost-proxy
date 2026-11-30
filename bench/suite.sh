@@ -2,6 +2,7 @@
 # Runs inside the bench container (see run.sh). One proxy implementation per call:
 #   suite.sh plain LABEL BIN            HTTP and SOCKS5 listeners, client -> proxy -> backend
 #   suite.sh chain LABEL BIN TRANSPORT  client -> local proxy (http) -> socks5+TRANSPORT proxy -> backend
+#                                       (TRANSPORT sshd: an sshd:// proxy instead)
 # BIN is a ghost-proxy binary or "gost". CPUs: proxy 0-3, local proxy 4-7, client 8-11, backend 12-15.
 set -u
 kind=$1 label=$2 bin=$3 tr=${4:-}
@@ -11,6 +12,7 @@ pkill loadgen; pkill ghost-proxy; pkill gost; sleep 0.5
 [ -f /tmp/cert.pem ] || openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 30 \
   -subj /CN=localhost -addext subjectAltName=IP:127.0.0.1 -addext basicConstraints=critical,CA:FALSE \
   -keyout /tmp/key.pem -out /tmp/cert.pem 2>/dev/null
+[ -f /tmp/ssh_host ] || ssh-keygen -q -t ed25519 -N "" -f /tmp/ssh_host
 THREADS=4 taskset -c 12-15 $W/out/bin/loadgen server 127.0.0.1:9000 2>/dev/null &
 
 # Both implementations log one line per tunnel; the logs go to a file, as in production.
@@ -28,16 +30,19 @@ if [ "$kind" = plain ]; then
   fi
   C=$P
 else
+  # sshd is a scheme of its own (SSH port forwarding); the rest carry socks5.
+  if [ "$tr" = sshd ]; then sch=sshd; else sch=socks5+$tr; fi
   if [ "$bin" = gost ]; then
-    P=$(start 0-3 $label.srv.log $W/out/bin/gost -L "socks5+$tr://$AUTH@127.0.0.1:18443")
+    P=$(start 0-3 $label.srv.log $W/out/bin/gost -L "$sch://$AUTH@127.0.0.1:18443")
     sleep 0.5
-    C=$(start 4-7 $label.cli.log $W/out/bin/gost -L "http://$AUTH@127.0.0.1:18080" -F "socks5+$tr://$AUTH@127.0.0.1:18443")
+    C=$(start 4-7 $label.cli.log $W/out/bin/gost -L "http://$AUTH@127.0.0.1:18080" -F "$sch://$AUTH@127.0.0.1:18443")
   else
-    case $tr in tls | wss | mwss) cert="certFile=/tmp/cert.pem&keyFile=/tmp/key.pem&" ca="?caFile=/tmp/cert.pem" ;;
+    case $tr in tls | wss | mwss | h2 | quic) cert="certFile=/tmp/cert.pem&keyFile=/tmp/key.pem&" ca="?caFile=/tmp/cert.pem" ;;
+      sshd) cert="privateKeyFile=/tmp/ssh_host&" ca="?insecureSkipHostKeyVerify=true" ;;
       *) cert="" ca="" ;; esac
-    P=$(start 0-3 $label.srv.log env GHOST_AUTH=$AUTH $bin -L "socks5+$tr://127.0.0.1:18443?${cert}allowLocal=true")
+    P=$(start 0-3 $label.srv.log env GHOST_AUTH=$AUTH $bin -L "$sch://127.0.0.1:18443?${cert}allowLocal=true")
     sleep 0.5
-    C=$(start 4-7 $label.cli.log env GHOST_AUTH=$AUTH $bin -L "http://127.0.0.1:18080" -F "socks5+$tr://$AUTH@127.0.0.1:18443$ca")
+    C=$(start 4-7 $label.cli.log env GHOST_AUTH=$AUTH $bin -L "http://127.0.0.1:18080" -F "$sch://$AUTH@127.0.0.1:18443$ca")
   fi
 fi
 sleep 1
