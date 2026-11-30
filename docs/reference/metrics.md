@@ -25,7 +25,7 @@ restarts.
 | `chain` | the name of a chain from a `-C` config file; absent for the `-F` chain | `upstream` |
 | `hop` | the chain hop, counting from 1 in `-F` order (or in the chain's `hops` order) | `1` |
 | `node` | the chain node's display name and address, without credentials | `socks5+wss://vps.example.com:443`, `sshd://bastion:22` |
-| `version` | the program version | `0.3.0` |
+| `version` | the program version | `0.3.1` |
 
 Label values escape `\`, `"` and newlines.
 
@@ -76,7 +76,7 @@ Notes:
 ```
 # HELP ghost_build_info Version of the running proxy.
 # TYPE ghost_build_info gauge
-ghost_build_info{version="0.3.0"} 1
+ghost_build_info{version="0.3.1"} 1
 # HELP ghost_listener_connections_total Tunnels set up.
 # TYPE ghost_listener_connections_total counter
 ghost_listener_connections_total{listener="auto://0.0.0.0:8080"} 42

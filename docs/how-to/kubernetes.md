@@ -34,7 +34,7 @@ called `gp-ghost-proxy`.
 From the OCI registry (Helm 3.8 or later):
 
 ```sh
-helm install gp oci://ghcr.io/extimsu/charts/ghost-proxy --version 0.3.0 \
+helm install gp oci://ghcr.io/extimsu/charts/ghost-proxy --version 0.3.1 \
   -n proxy --create-namespace --wait
 ```
 
@@ -47,7 +47,7 @@ helm install gp ./charts/ghost-proxy -n proxy --create-namespace --wait
 Or from the `.tgz` attached to the [GitHub release](https://github.com/extimsu/ghost-proxy/releases):
 
 ```sh
-helm install gp ghost-proxy-0.3.0.tgz -n proxy --create-namespace --wait
+helm install gp ghost-proxy-0.3.1.tgz -n proxy --create-namespace --wait
 ```
 
 The defaults give you an HTTP proxy on port 8080 and a SOCKS5 proxy on port 1080. Both are reachable
@@ -97,7 +97,7 @@ Pick one of these three ways:
 
    ```sh
    kubectl -n proxy delete secret gp-ghost-proxy-auth
-   helm upgrade gp oci://ghcr.io/extimsu/charts/ghost-proxy --version 0.3.0 -n proxy --reuse-values
+   helm upgrade gp oci://ghcr.io/extimsu/charts/ghost-proxy --version 0.3.1 -n proxy --reuse-values
    ```
 
 The password must be 12 to 255 bytes. Changing it through the chart restarts the pods. If you change an
@@ -540,7 +540,7 @@ spec:
   source:
     repoURL: ghcr.io/extimsu/charts
     chart: ghost-proxy
-    targetRevision: 0.3.0
+    targetRevision: 0.3.1
     helm:
       valuesObject:
         auth:
@@ -556,7 +556,7 @@ metadata: {name: ghost-proxy, namespace: proxy}
 spec:
   interval: 1h
   url: oci://ghcr.io/extimsu/charts/ghost-proxy
-  ref: {tag: 0.3.0}
+  ref: {tag: 0.3.1}
 ---
 apiVersion: helm.toolkit.fluxcd.io/v2
 kind: HelmRelease
@@ -572,16 +572,16 @@ spec:
 
 ```yaml
 image:
-  digest: sha256:…   # from: docker buildx imagetools inspect ghcr.io/extimsu/ghost-proxy:0.3.0
+  digest: sha256:…   # from: docker buildx imagetools inspect ghcr.io/extimsu/ghost-proxy:0.3.1
 ```
 
 The release images are signed with build provenance. Verify them before pinning:
-`gh attestation verify oci://ghcr.io/extimsu/ghost-proxy:0.3.0 -R extimsu/ghost-proxy`.
+`gh attestation verify oci://ghcr.io/extimsu/ghost-proxy:0.3.1 -R extimsu/ghost-proxy`.
 
 ## Upgrade, roll back and uninstall
 
 ```sh
-helm upgrade gp oci://ghcr.io/extimsu/charts/ghost-proxy --version 0.3.0 -n proxy -f values.yaml --wait
+helm upgrade gp oci://ghcr.io/extimsu/charts/ghost-proxy --version 0.3.1 -n proxy -f values.yaml --wait
 helm history gp -n proxy
 helm rollback gp 1 -n proxy --wait
 helm uninstall gp -n proxy
@@ -610,7 +610,7 @@ helm get manifest gp -n proxy | grep -A30 'args:'
 helm template gp ./charts/ghost-proxy -f values.yaml --show-only templates/deployment.yaml
 ```
 
-Run the same arguments locally with `docker run --rm -e GHOST_AUTH=u:password-1234 ghcr.io/extimsu/ghost-proxy:0.3.0 <args>`.
+Run the same arguments locally with `docker run --rm -e GHOST_AUTH=u:password-1234 ghcr.io/extimsu/ghost-proxy:0.3.1 <args>`.
 Messages from the chart itself (before anything is installed) are listed in
 [Helm chart values](../reference/helm-values.md#template-errors). Messages from ghost-proxy are in
 [Errors](../reference/errors.md). The image has no shell, so `kubectl exec` does not work. Use

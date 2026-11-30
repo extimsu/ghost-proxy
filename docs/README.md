@@ -3,7 +3,7 @@
 ghost-proxy is a small, fast HTTP / SOCKS5 proxy, tunnel (TLS, WebSocket, HTTP/2, QUIC, KCP, SSH)
 and port forwarder: a Rust port of the core of [go-gost](https://github.com/go-gost/gost), in a
 single static binary of about 6 MB (about 1.2 MB built with `--no-default-features`).
-This documentation covers version 0.3.0.
+This documentation covers version 0.3.1.
 
 The pages are split by what you need right now:
 
