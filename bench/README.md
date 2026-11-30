@@ -10,7 +10,10 @@ SECS=30 bench/run.sh                          # longer runs
 EXTRA=/path/to/ghost-proxy bench/run.sh       # also test another static Linux binary
 ```
 
-Results land in `bench/out/results.jsonl` and are printed as a Markdown table.
+Results land in `bench/out/results.jsonl`, are printed as a Markdown table and drawn in
+`bench/out/chart.svg`. To publish a run, copy `results.jsonl` into a dated folder under
+`results/` and redraw the chart the README shows:
+`python3 bench/chart.py bench/results/DATE/results.jsonl bench/chart.svg`.
 
 ## What runs
 

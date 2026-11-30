@@ -29,13 +29,23 @@ A small, fast HTTP and SOCKS5 proxy, TLS proxy and TCP tunnel written in Rust. I
 - **Kubernetes:** a Helm chart with generated credentials, cert-manager TLS, Prometheus Operator
   monitors and alerts, network policies and `helm test`
 
+## Performance
+
+Against gost 3 on the same 4 CPU cores, ghost-proxy opens tunnels faster everywhere: 3-6x faster
+over TLS and WebSocket. It moves more data through a single tunnel and uses less memory. Over tls
+and wss, gost is still ahead with many parallel requests or downloads.
+
+[![ghost-proxy vs gost 3 load test](bench/chart.svg)](bench/README.md)
+
+Method, all numbers and raw data: [bench/README.md](bench/README.md).
+
 ## Install
 
 **Prebuilt binary** (Linux x86_64/aarch64 static musl, macOS x86_64/arm64) from
 [Releases](https://github.com/extimsu/ghost-proxy/releases/latest):
 
 ```sh
-v=v0.2.0 t=x86_64-unknown-linux-musl   # or aarch64-unknown-linux-musl, aarch64-apple-darwin, x86_64-apple-darwin
+v=v0.2.1 t=x86_64-unknown-linux-musl   # or aarch64-unknown-linux-musl, aarch64-apple-darwin, x86_64-apple-darwin
 curl -LO "https://github.com/extimsu/ghost-proxy/releases/download/$v/ghost-proxy-$v-$t.tar.gz"
 gh attestation verify "ghost-proxy-$v-$t.tar.gz" -R extimsu/ghost-proxy   # optional: check build provenance
 tar xzf "ghost-proxy-$v-$t.tar.gz" && "./ghost-proxy-$v-$t/ghost-proxy" --version
@@ -52,7 +62,7 @@ docker run --rm -e GHOST_AUTH="me:$(openssl rand -hex 16)" -p 127.0.0.1:8080:808
 **Kubernetes** (Helm 3.8+):
 
 ```sh
-helm install gp oci://ghcr.io/extimsu/charts/ghost-proxy --version 0.2.0 -n proxy --create-namespace --wait
+helm install gp oci://ghcr.io/extimsu/charts/ghost-proxy --version 0.2.1 -n proxy --create-namespace --wait
 ```
 
 See [Deploy on Kubernetes with Helm](docs/tutorials/kubernetes.md).

@@ -47,3 +47,4 @@ for i in $impls; do
 done
 cat out/results/*.jsonl > out/results.jsonl
 sh "$B/table.sh" out/results.jsonl
+python3 "$B/chart.py" out/results.jsonl out/chart.svg && echo "chart: bench/out/chart.svg"
