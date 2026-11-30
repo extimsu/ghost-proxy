@@ -776,7 +776,7 @@ dependencies = [
 
 [[package]]
 name = "ghost-proxy"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "aes 0.8.4",
  "bytes",

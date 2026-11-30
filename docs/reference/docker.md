@@ -17,7 +17,7 @@ Every release tag `vX.Y.Z` publishes:
 | Property | Value |
 |---|---|
 | Name | `ghcr.io/extimsu/ghost-proxy` |
-| Tags | `0.2.1` (exact), `0.2` (latest patch of 0.2), `latest` (latest release) |
+| Tags | `0.3.0` (exact), `0.3` (latest patch of 0.3), `latest` (latest release) |
 | Platforms | `linux/amd64`, `linux/arm64` |
 | Base | `scratch`: the static musl binary and nothing else (no shell, no package manager, no CA bundle needed: root CAs are compiled in) |
 | Size | about 6 MB |
