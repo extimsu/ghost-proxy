@@ -17,7 +17,7 @@ Every release tag `vX.Y.Z` publishes:
 | Property | Value |
 |---|---|
 | Name | `ghcr.io/extimsu/ghost-proxy` |
-| Tags | `0.2.0` (exact), `0.2` (latest patch of 0.2), `latest` (latest release) |
+| Tags | `0.2.1` (exact), `0.2` (latest patch of 0.2), `latest` (latest release) |
 | Platforms | `linux/amd64`, `linux/arm64` |
 | Base | `scratch`: the static musl binary and nothing else (no shell, no package manager, no CA bundle needed: root CAs are compiled in) |
 | Size | about 2.4 MB |
@@ -33,8 +33,8 @@ again.
 
 ```sh
 docker run --rm -e GHOST_AUTH="me:$(openssl rand -hex 16)" -p 127.0.0.1:8080:8080 \
-  ghcr.io/extimsu/ghost-proxy:0.2.0 -L http://:8080
-gh attestation verify oci://ghcr.io/extimsu/ghost-proxy:0.2.0 -R extimsu/ghost-proxy
+  ghcr.io/extimsu/ghost-proxy:0.2.1 -L http://:8080
+gh attestation verify oci://ghcr.io/extimsu/ghost-proxy:0.2.1 -R extimsu/ghost-proxy
 ```
 
 Because the container runs as a non-root user, listen on ports above 1024 inside the container and
@@ -77,7 +77,7 @@ The chart in `charts/ghost-proxy` deploys the image to Kubernetes (1.25 or later
 version equals the application version.
 
 ```sh
-helm install gp oci://ghcr.io/extimsu/charts/ghost-proxy --version 0.2.0 \
+helm install gp oci://ghcr.io/extimsu/charts/ghost-proxy --version 0.2.1 \
   -n proxy --create-namespace
 helm test gp -n proxy
 ```

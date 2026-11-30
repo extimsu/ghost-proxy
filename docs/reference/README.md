@@ -1,6 +1,6 @@
 # Reference
 
-Exact, complete descriptions of what Ghost-Proxy 0.2.0 accepts and does. These pages describe;
+Exact, complete descriptions of what Ghost-Proxy 0.2.1 accepts and does. These pages describe;
 they do not teach. To learn, start with the [tutorials](../tutorials/README.md). To get a task
 done, see the [how-to guides](../how-to/README.md). For the reasons behind the design, read the
 [explanation](../explanation/README.md).

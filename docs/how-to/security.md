@@ -317,7 +317,7 @@ readable only by its owner and root. So prefer `GHOST_AUTH=user:password` over `
   ```yaml
   services:
     ghost-proxy:
-      image: ghcr.io/extimsu/ghost-proxy:0.2.0
+      image: ghcr.io/extimsu/ghost-proxy:0.2.1
       command: ["-L", "http://:8080?authFile=/run/secrets/ghost_users"]
       secrets: [ghost_users]
   secrets:

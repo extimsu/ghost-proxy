@@ -4,7 +4,7 @@ Deploys [ghost-proxy](https://github.com/extimsu/ghost-proxy): an HTTP / SOCKS5 
 WebSocket tunnel and port forwarder in a 2 MB static binary.
 
 ```sh
-helm install gp oci://ghcr.io/extimsu/charts/ghost-proxy --version 0.2.0 -n proxy --create-namespace --wait
+helm install gp oci://ghcr.io/extimsu/charts/ghost-proxy --version 0.2.1 -n proxy --create-namespace --wait
 helm test gp -n proxy --logs
 kubectl -n proxy get secret gp-ghost-proxy-auth -o jsonpath='{.data.GHOST_AUTH}' | base64 -d; echo
 ```

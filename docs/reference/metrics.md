@@ -24,7 +24,7 @@ restarts.
 | `listener` | the listener's [display name](schemes.md#display-names) and bound address. A port range has one series per port. | `http://0.0.0.0:8080`, `mwss://0.0.0.0:443`, `tcp://0.0.0.0:2222`, `udp://0.0.0.0:5353`, `rtcp://0.0.0.0:8022` |
 | `hop` | the chain hop, counting from 1 in `-F` order | `1` |
 | `node` | the chain node's display name and address, without credentials | `socks5+wss://vps.example.com:443` |
-| `version` | the program version | `0.2.0` |
+| `version` | the program version | `0.2.1` |
 
 Label values escape `\`, `"` and newlines.
 
@@ -59,7 +59,7 @@ Notes:
 ```
 # HELP ghost_build_info Version of the running proxy.
 # TYPE ghost_build_info gauge
-ghost_build_info{version="0.2.0"} 1
+ghost_build_info{version="0.2.1"} 1
 # HELP ghost_listener_connections_total Tunnels set up.
 # TYPE ghost_listener_connections_total counter
 ghost_listener_connections_total{listener="auto://0.0.0.0:8080"} 42

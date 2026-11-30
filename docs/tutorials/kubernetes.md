@@ -35,7 +35,7 @@ kubectl now talks to the new cluster.
 ## Step 2: install the chart
 
 ```sh
-helm install proxy oci://ghcr.io/extimsu/charts/ghost-proxy --version 0.2.0 \
+helm install proxy oci://ghcr.io/extimsu/charts/ghost-proxy --version 0.2.1 \
   -n proxy --create-namespace --wait
 ```
 
@@ -48,7 +48,7 @@ NAMESPACE: proxy
 STATUS: deployed
 REVISION: 1
 NOTES:
-ghost-proxy 0.2.0 is running as proxy-ghost-proxy in namespace proxy.
+ghost-proxy 0.2.1 is running as proxy-ghost-proxy in namespace proxy.
 
 Listeners:
   http: http://:8080
@@ -207,7 +207,7 @@ refuses destinations in 10/8, 172.16/12, 192.168/16, 100.64/10 and fc00::/7, and
 Services in those ranges. Apply it:
 
 ```sh
-helm upgrade proxy oci://ghcr.io/extimsu/charts/ghost-proxy --version 0.2.0 \
+helm upgrade proxy oci://ghcr.io/extimsu/charts/ghost-proxy --version 0.2.1 \
   -n proxy -f values.yaml --wait
 ```
 
@@ -256,7 +256,7 @@ curl -s 127.0.0.1:9100/metrics | grep -E '^ghost_(build_info|listener_(connectio
 ```
 
 ```
-ghost_build_info{version="0.2.0"} 1
+ghost_build_info{version="0.2.1"} 1
 ghost_listener_connections_total{listener="http://0.0.0.0:8080"} 1
 ghost_listener_denied_total{listener="http://0.0.0.0:8080"} 2
 ```
