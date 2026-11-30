@@ -1954,6 +1954,7 @@ async fn chain_bypass_sends_matching_targets_around_the_hop() {
 
 #[tokio::test]
 async fn health_check_connections_are_not_handshake_errors() {
+    let _l = LOOPBACK.read().await; // a ban on 127.0.0.1 would drop the request uncounted
     let (addr, n, _chain) = spawn_full("http://u:password-123@:0", &[]).await;
     for _ in 0..3 {
         drop(TcpStream::connect(&addr).await.unwrap()); // a TCP probe: connect, close
