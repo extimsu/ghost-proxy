@@ -41,7 +41,8 @@ Both proxies log one line per tunnel to a file, as they would in production.
 
 ## Results
 
-From one run on a 16-CPU Linux VM (OrbStack on Apple silicon), 10 seconds a test. "Cores" is
+From one run on a 16-CPU Linux VM (OrbStack on Apple silicon), 10 seconds a test. The raw
+data, and the experiments behind the notes below, are in [results/2026-11-30](results/2026-11-30/). "Cores" is
 CPU time over wall time for the proxy on CPUs 0-3; memory is its peak RSS.
 
 | test | ghost-proxy | gost 3 | ghost cores | gost cores | ghost MB | gost MB |
