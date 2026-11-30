@@ -127,7 +127,7 @@ ghost-proxy -L 'http://:8080?authFile=users.txt&bypass=private&limiter.conn.out=
 one exit IP for scrapers and CI runners, metrics and alerts for audited outbound access.
 
 ```sh
-helm install gp oci://ghcr.io/extimsu/charts/ghost-proxy --version 0.3.1 -n proxy --create-namespace
+helm install gp oci://ghcr.io/extimsu/charts/ghost-proxy --version 0.3.2 -n proxy --create-namespace
 ```
 
 **Not the right tool** for a whole-machine VPN (each app must be set to use the proxy; use
@@ -165,7 +165,7 @@ docker run --rm -e GHOST_AUTH="me:$(openssl rand -hex 16)" -p 127.0.0.1:8080:808
 **Kubernetes** (Helm 3.8+):
 
 ```sh
-helm install gp oci://ghcr.io/extimsu/charts/ghost-proxy --version 0.3.1 -n proxy --create-namespace --wait
+helm install gp oci://ghcr.io/extimsu/charts/ghost-proxy --version 0.3.2 -n proxy --create-namespace --wait
 ```
 
 See [Deploy on Kubernetes with Helm](docs/tutorials/kubernetes.md).

@@ -39,7 +39,7 @@ dependencies.
 ## Run it with Docker
 
 The image `ghcr.io/extimsu/ghost-proxy` (linux/amd64, linux/arm64) is the static binary on an
-empty base, running as user 65534. Tags: `0.3.1`, `0.3`, `latest`. Pin `0.3.1` or `0.3` in
+empty base, running as user 65534. Tags: `0.3.2`, `0.3`, `latest`. Pin `0.3.2` or `0.3` in
 production.
 
 ```sh
@@ -47,7 +47,7 @@ export GHOST_AUTH="alice:$(openssl rand -hex 16)"
 docker run -d --name ghost-proxy --restart unless-stopped \
   --read-only --cap-drop ALL --security-opt no-new-privileges \
   -e GHOST_AUTH -p 8443:8443 -v "$PWD/tls:/tls:ro" \
-  ghcr.io/extimsu/ghost-proxy:0.3.1 \
+  ghcr.io/extimsu/ghost-proxy:0.3.2 \
   -L 'https://:8443?certFile=/tls/cert.pem&keyFile=/tls/key.pem'
 docker logs -f ghost-proxy
 ```
@@ -66,7 +66,7 @@ capabilities, `no-new-privileges`, and `GHOST_AUTH` from `.env`. A typical serve
 ```yaml
 services:
   ghost-proxy:
-    image: ghcr.io/extimsu/ghost-proxy:0.3.1
+    image: ghcr.io/extimsu/ghost-proxy:0.3.2
     restart: unless-stopped
     environment:
       GHOST_AUTH: ${GHOST_AUTH:?set GHOST_AUTH=user:password in .env}
@@ -429,7 +429,7 @@ lockout and limits apply to the balancer
    | A `-F` node without a scheme speaks HTTP instead of being an error | Nothing |
    | Connections that close without sending anything are no longer logged as errors | Nothing |
 
-2. Replace the binary or change the image tag to `0.3.1`, and restart.
+2. Replace the binary or change the image tag to `0.3.2`, and restart.
 3. Check the log for `error:` at startup and for `listening` lines.
 
 0.2.0 accepts every 0.1.0 command line that did not depend on the points above.
